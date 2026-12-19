@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::proto::header::Smb2Header;
 use crate::proto::messages::LogoffResponse;
 
-use crate::conn::state::Connection;
+use crate::conn::state::{CloseKind, Connection};
 use crate::dispatch::HandlerResponse;
 use crate::ntstatus;
 use crate::server::ServerState;
@@ -19,7 +19,7 @@ pub async fn handle(
     if hdr.session_id == 0 {
         return HandlerResponse::err(ntstatus::STATUS_USER_SESSION_DELETED);
     }
-    conn.close_session(hdr.session_id).await;
+    conn.close_session(hdr.session_id, CloseKind::Client).await;
     let mut buf = Vec::new();
     LogoffResponse::default()
         .write_to(&mut buf)

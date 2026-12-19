@@ -79,6 +79,12 @@ pub async fn handle(
         granted
     };
 
+    let max_trees = server.config.limits.max_trees_per_session;
+    if sess_arc.read().await.trees.read().await.len() >= max_trees {
+        warn!(limit = max_trees, "too many tree connects on session");
+        return HandlerResponse::err(ntstatus::STATUS_INSUFFICIENT_RESOURCES);
+    }
+
     let tree_id = sess_arc.read().await.alloc_tree_id();
     let tc = Arc::new(tokio::sync::RwLock::new(TreeConnect::new(
         tree_id,

@@ -93,6 +93,11 @@ name = "integration_negotiate"
 path = "tests/integration_negotiate.rs"
 required-features = ["localfs"]
 
+[[test]]
+name = "integration_close_semantics"
+path = "tests/integration_close_semantics.rs"
+required-features = ["localfs"]
+
 [profile.release]
 opt-level = 3
 lto = true

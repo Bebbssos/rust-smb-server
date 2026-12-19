@@ -28,14 +28,15 @@ pub struct WriteRequest {
     pub write_channel_info_offset: u16,
     pub write_channel_info_length: u16,
     pub flags: u32,
-    /// MS-SMB2: at least 1 byte of payload buffer is required on the wire
-    /// even when length=0.
+    /// Exactly `length` bytes. MS-SMB2 has clients send one padding byte
+    /// when `length` is 0; it is not data, so it is left unread (a parsed
+    /// zero-length write carries no bytes).
     ///
     /// `length` is a raw client-controlled `u32`; parsed with
     /// [`read_bounded_vec_u8`] so a malicious/corrupt oversized value can't
     /// force an allocation past what the buffer actually contains (see
     /// module docs on `bounded`).
-    #[br(parse_with = read_bounded_vec_u8, args(if length == 0 { 1 } else { length as usize }))]
+    #[br(parse_with = read_bounded_vec_u8, args(length as usize))]
     pub data: Vec<u8>,
 }
 
@@ -132,6 +133,17 @@ mod tests {
     /// claiming a multi-GiB payload must fail cleanly rather than trying to
     /// allocate ~4 GiB per connection (which, pre-fix, could abort the whole
     /// process via `handle_alloc_error` on allocation failure).
+    /// The padding byte of a zero-length write is not data.
+    #[test]
+    fn zero_length_padding_byte_is_not_data() {
+        let mut buf = vec![0u8; 48];
+        buf[0..2].copy_from_slice(&49u16.to_le_bytes());
+        buf.push(0xAB);
+        assert!(WriteRequest::parse(&buf).unwrap().data.is_empty());
+        // ...and its absence is tolerated.
+        assert!(WriteRequest::parse(&buf[..48]).unwrap().data.is_empty());
+    }
+
     #[test]
     fn oversized_length_is_rejected_not_allocated() {
         let mut buf = vec![0u8; 48];

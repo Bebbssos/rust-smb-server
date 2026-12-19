@@ -22,6 +22,7 @@ use crate::utils::{fill_random, now_filetime};
 // Linux cifs mounts do not send enough NTLM material for the server to derive
 // matching SMB3 signing keys.
 pub(crate) const NEGOTIATE_SECURITY_MODE: u16 = 0x0001;
+const SECURITY_MODE_SIGNING_REQUIRED: u16 = 0x0002;
 
 const CAP_DFS: u32 = 0x0000_0001;
 const CAP_LEASING: u32 = 0x0000_0002;
@@ -61,8 +62,36 @@ pub async fn handle(
     };
     *conn.dialect.write().await = Some(dialect);
     *conn.client_guid.write().await = Uuid::from_bytes(req.client_guid);
+    conn.client_requires_signing.store(
+        req.security_mode & SECURITY_MODE_SIGNING_REQUIRED != 0,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    // 3.1.1: answer SIGNING_CAPABILITIES only if the client sent it, with
+    // the first of its algorithms we implement (AES-GMAC is not, so it is
+    // never chosen); without the context 3.1.1 signs with AES-CMAC.
+    let client_signing = if dialect == Dialect::Smb311 {
+        client_signing_algorithms(&req, body)
+    } else {
+        None
+    };
+    let signing_algorithm = client_signing.as_ref().map(|algos| {
+        algos
+            .iter()
+            .copied()
+            .find(|a| {
+                matches!(
+                    *a,
+                    SigningCapabilities::ALGORITHM_AES_CMAC
+                        | SigningCapabilities::ALGORITHM_HMAC_SHA256
+                )
+            })
+            .unwrap_or(SigningCapabilities::ALGORITHM_AES_CMAC)
+    });
     *conn.signing_algo.write().await = match dialect {
         Dialect::Smb202 | Dialect::Smb210 => SigningAlgo::HmacSha256,
+        _ if signing_algorithm == Some(SigningCapabilities::ALGORITHM_HMAC_SHA256) => {
+            SigningAlgo::HmacSha256
+        }
         _ => SigningAlgo::AesCmac,
     };
 
@@ -99,25 +128,26 @@ pub async fn handle(
             data: preauth_data,
         };
 
-        // SIGNING_CAPABILITIES — advertise AES-CMAC.
-        let signing_caps = SigningCapabilities {
-            signing_algorithm_count: 1,
-            signing_algorithms: vec![SigningCapabilities::ALGORITHM_AES_CMAC],
-        };
-        let signing_data = {
-            use binrw::BinWrite;
-            let mut c = std::io::Cursor::new(Vec::new());
-            BinWrite::write(&signing_caps, &mut c).expect("signing negotiate context encodes");
-            c.into_inner()
-        };
-        let signing_ctx = NegotiateContext {
-            context_type: NegotiateContext::TYPE_SIGNING,
-            data_length: signing_data.len() as u16,
-            reserved: 0,
-            data: signing_data,
-        };
+        let mut ctxs = vec![preauth_ctx];
+        if let Some(algorithm) = signing_algorithm {
+            let signing_caps = SigningCapabilities {
+                signing_algorithm_count: 1,
+                signing_algorithms: vec![algorithm],
+            };
+            let signing_data = {
+                use binrw::BinWrite;
+                let mut c = std::io::Cursor::new(Vec::new());
+                BinWrite::write(&signing_caps, &mut c).expect("signing negotiate context encodes");
+                c.into_inner()
+            };
+            ctxs.push(NegotiateContext {
+                context_type: NegotiateContext::TYPE_SIGNING,
+                data_length: signing_data.len() as u16,
+                reserved: 0,
+                data: signing_data,
+            });
+        }
 
-        let ctxs = vec![preauth_ctx, signing_ctx];
         if let Err(e) = NegotiateContext::encode_list(&ctxs, &mut contexts_bytes) {
             tracing::error!(error = %e, "encode_list failed");
             return HandlerResponse::err(ntstatus::STATUS_INVALID_PARAMETER);
@@ -170,6 +200,23 @@ pub async fn handle(
     let mut hr = HandlerResponse::ok(body_out);
     hr.skip_signing = true;
     hr
+}
+
+/// The SigningAlgorithms of a 3.1.1 request's SMB2_SIGNING_CAPABILITIES
+/// context, if it sent one. `body` starts right after the SMB2 header; the
+/// context offset is from the start of the header.
+fn client_signing_algorithms(req: &NegotiateRequest, body: &[u8]) -> Option<Vec<u16>> {
+    use binrw::BinRead;
+    let raw = req.negotiate_context_offset_or_client_start_time;
+    let offset = (raw & 0xFFFF_FFFF) as usize;
+    let count = ((raw >> 32) & 0xFFFF) as u16;
+    let list = body.get(offset.checked_sub(64)?..)?;
+    let contexts = NegotiateContext::parse_list(list, count).ok()?;
+    let ctx = contexts
+        .iter()
+        .find(|c| c.context_type == NegotiateContext::TYPE_SIGNING)?;
+    let caps = SigningCapabilities::read(&mut std::io::Cursor::new(&ctx.data)).ok()?;
+    Some(caps.signing_algorithms)
 }
 
 /// Build the SMB2 NEGOTIATE response sent in reply to an SMB1 multi-protocol

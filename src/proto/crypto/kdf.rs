@@ -117,6 +117,23 @@ mod tests {
         assert_eq!(out.as_slice(), expected.as_slice());
     }
 
+    /// Cross-check against an independent implementation: impacket's
+    /// `crypto.KDF_CounterMode(key, label, context, 128)` with
+    /// key = 00 01 .. 0f and (3.1.1) preauth hash = 00 01 .. 3f.
+    #[test]
+    fn smb2_kdf_matches_impacket() {
+        let key: Vec<u8> = (0u8..16).collect();
+        assert_eq!(
+            signing_key_30(&key).as_slice(),
+            hex::decode("6234814cbb8ea9227440ebfeb5eacbe1").unwrap()
+        );
+        let preauth: [u8; 64] = std::array::from_fn(|i| i as u8);
+        assert_eq!(
+            signing_key_311(&key, &preauth).as_slice(),
+            hex::decode("f7e5401ecc6e79ef9eab401b05004e4f").unwrap()
+        );
+    }
+
     /// 3.1.1 derivation differs from 3.0 (different label, 64-byte context).
     #[test]
     fn smb2_kdf_311_differs_from_30() {

@@ -102,7 +102,6 @@ pub fn encode_av_pairs(pairs: &[AvPair]) -> Vec<u8> {
 }
 
 /// Decode AV_PAIRs from a byte slice; stops at (and consumes) the EOL entry.
-#[cfg(test)]
 pub fn decode_av_pairs(buf: &[u8]) -> ProtoResult<Vec<AvPair>> {
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -372,7 +371,9 @@ pub struct NtlmAuthenticate {
     #[allow(dead_code)]
     pub workstation: String,
     pub encrypted_random_session_key: Vec<u8>,
-    /// Optional MIC (16 bytes, zeroed in source bytes during the MIC HMAC).
+    /// The 16 bytes at the MIC position (offset 72), when the payload starts
+    /// late enough for the field to exist. Whether it *is* a MIC is decided
+    /// by `MsvAvFlags` in the NTLMv2 response — see [`Self::mic_flagged`].
     pub mic: Option<[u8; 16]>,
     /// Offset of the MIC field within `raw`, if present (for re-zero during validation).
     pub mic_offset: Option<usize>,
@@ -490,6 +491,128 @@ impl NtlmAuthenticate {
             raw: buf.to_vec(),
         })
     }
+
+    /// Whether the client declared a MIC: `MsvAvFlags` bit 0x2 in the AV
+    /// pairs of its NTLMv2 response (MS-NLMP §2.2.2.1, §3.2.5.1.2).
+    pub fn mic_flagged(&self) -> bool {
+        // NTLMv2_RESPONSE = NTProofStr(16) || NTLMv2_CLIENT_CHALLENGE, whose
+        // AV pairs start 28 bytes in.
+        let Some(av) = self.nt_response.get(16 + 28..) else {
+            return false;
+        };
+        let Ok(pairs) = decode_av_pairs(av) else {
+            return false;
+        };
+        pairs.iter().any(|p| {
+            p.id == AvId::Flags as u16
+                && p.value.len() >= 4
+                && u32::from_le_bytes([p.value[0], p.value[1], p.value[2], p.value[3]]) & 0x2 != 0
+        })
+    }
+}
+
+// --- Session security (MS-NLMP §3.4) ----------------------------------------
+
+/// NTLM signing/sealing keys for one authenticated context, as used for the
+/// SPNEGO `mechListMIC` (MS-SPNG §3.2.5.1). Only extended session security
+/// is supported — every NTLMv2 client negotiates it.
+#[derive(Clone)]
+pub struct NtlmSessionSecurity {
+    flags: u32,
+    client_sign_key: [u8; 16],
+    client_seal_key: [u8; 16],
+    server_sign_key: [u8; 16],
+    server_seal_key: [u8; 16],
+}
+
+impl NtlmSessionSecurity {
+    /// Derive the four keys (MS-NLMP §3.4.5.2 SIGNKEY, §3.4.5.3 SEALKEY) from
+    /// the ExportedSessionKey and the negotiated flags.
+    pub fn new(flags: u32, exported_session_key: &[u8; 16]) -> ProtoResult<Self> {
+        if flags & flags::NTLMSSP_NEGOTIATE_EXTENDED_SESSIONSECURITY == 0 {
+            return Err(ProtoError::Auth(
+                "NTLM session security without extended session security",
+            ));
+        }
+        let seal_base: &[u8] = if flags & flags::NTLMSSP_NEGOTIATE_128 != 0 {
+            exported_session_key
+        } else if flags & flags::NTLMSSP_NEGOTIATE_56 != 0 {
+            &exported_session_key[..7]
+        } else {
+            &exported_session_key[..5]
+        };
+        let md5_of = |key: &[u8], magic: &[u8]| -> [u8; 16] {
+            let mut h = Md5::new();
+            h.update(key);
+            h.update(magic);
+            h.finalize().into()
+        };
+        Ok(Self {
+            flags,
+            client_sign_key: md5_of(
+                exported_session_key,
+                b"session key to client-to-server signing key magic constant\0",
+            ),
+            client_seal_key: md5_of(
+                seal_base,
+                b"session key to client-to-server sealing key magic constant\0",
+            ),
+            server_sign_key: md5_of(
+                exported_session_key,
+                b"session key to server-to-client signing key magic constant\0",
+            ),
+            server_seal_key: md5_of(
+                seal_base,
+                b"session key to server-to-client sealing key magic constant\0",
+            ),
+        })
+    }
+
+    /// MAC the server sends (server-to-client keys).
+    pub fn server_mac(&self, seq: u32, msg: &[u8]) -> [u8; 16] {
+        mac(
+            self.flags,
+            &self.server_sign_key,
+            &self.server_seal_key,
+            seq,
+            msg,
+        )
+    }
+
+    /// Check a MAC the client sent (client-to-server keys).
+    pub fn verify_client_mac(&self, seq: u32, msg: &[u8], supplied: &[u8]) -> bool {
+        let expected = mac(
+            self.flags,
+            &self.client_sign_key,
+            &self.client_seal_key,
+            seq,
+            msg,
+        );
+        ct_eq_16(supplied, &expected)
+    }
+}
+
+/// NTLMSSP_MESSAGE_SIGNATURE with extended session security (MS-NLMP
+/// §3.4.4.2): `Version(1) || Checksum(8) || SeqNum`, the checksum being the
+/// first 8 bytes of `HMAC_MD5(SigningKey, SeqNum || Message)`, RC4-encrypted
+/// with the sealing key under key exchange. The sealing handle is fresh here:
+/// SMB only uses it for the single SPNEGO mechListMIC in each direction.
+fn mac(flags: u32, sign_key: &[u8; 16], seal_key: &[u8; 16], seq: u32, msg: &[u8]) -> [u8; 16] {
+    let mut h = HmacMd5::new_from_slice(sign_key).expect("hmac key");
+    h.update(&seq.to_le_bytes());
+    h.update(msg);
+    let digest = h.finalize().into_bytes();
+    let mut checksum = [0u8; 8];
+    checksum.copy_from_slice(&digest[..8]);
+    if flags & flags::NTLMSSP_NEGOTIATE_KEY_EXCH != 0 {
+        let mut rc4 = Rc4::new_from_slice(seal_key).expect("16-byte rc4 key");
+        rc4.apply_keystream(&mut checksum);
+    }
+    let mut out = [0u8; 16];
+    out[..4].copy_from_slice(&1u32.to_le_bytes());
+    out[4..12].copy_from_slice(&checksum);
+    out[12..].copy_from_slice(&seq.to_le_bytes());
+    out
 }
 
 // --- Public state machine ---------------------------------------------------
@@ -505,7 +628,12 @@ pub enum Identity {
 #[derive(Debug, Clone)]
 pub struct AuthOutcome {
     pub identity: Identity,
+    /// The ExportedSessionKey (MS-NLMP §3.1.5.1.2): the RC4-unwrapped random
+    /// session key under key exchange, else the KeyExchangeKey.
     pub session_key: [u8; 16],
+    /// NegotiateFlags from the AUTHENTICATE_MESSAGE — select the NTLM
+    /// session-security variant for the SPNEGO mechListMIC.
+    pub negotiate_flags: u32,
 }
 
 /// Caller-supplied user record. We store only the precomputed NT hash —
@@ -664,6 +792,7 @@ impl NtlmServer {
             return Ok(AuthOutcome {
                 identity: Identity::Anonymous,
                 session_key: [0u8; 16],
+                negotiate_flags: auth.flags,
             });
         }
 
@@ -716,14 +845,18 @@ impl NtlmServer {
             key_exchange_key
         };
 
-        // ---- MIC validation: HMAC_MD5(SessionKey, NEGOTIATE || CHALLENGE || AUTHENTICATE-with-MIC-zeroed).
-        // We only validate if the client supplied a MIC (i.e. presence
-        // detected during parse) AND we actually have the negotiate/challenge
-        // bytes. If absent, treat as not supplied. This v1 server does not
-        // enforce MsvAvFlags bit 0x2 from the challenge target-info.
-        if let (Some(mic_off), true) = (auth.mic_offset, !self.negotiate_bytes.is_empty())
-            && let Some(supplied) = auth.mic
-        {
+        // ---- MIC validation (MS-NLMP §3.2.5.1.2): when the client's
+        // MsvAvFlags declare a MIC, it must be present and equal
+        // HMAC_MD5(ExportedSessionKey, NEGOTIATE || CHALLENGE ||
+        // AUTHENTICATE-with-MIC-zeroed). Without the flag there is no MIC
+        // field to check, whatever the payload offsets look like.
+        if auth.mic_flagged() {
+            let (Some(mic_off), Some(supplied)) = (auth.mic_offset, auth.mic) else {
+                return Err(ProtoError::Auth("MIC declared but missing"));
+            };
+            if self.negotiate_bytes.is_empty() {
+                return Err(ProtoError::Auth("MIC declared without a NEGOTIATE_MESSAGE"));
+            }
             let mut auth_zeroed = auth.raw.clone();
             if auth_zeroed.len() < mic_off + 16 {
                 return Err(ProtoError::Auth("MIC offset out of range"));
@@ -747,6 +880,7 @@ impl NtlmServer {
                 domain: auth.domain.clone(),
             },
             session_key,
+            negotiate_flags: auth.flags,
         })
     }
 }
@@ -1019,6 +1153,134 @@ mod tests {
             .authenticate(&buf, |_u, _d| Some(bad.clone()))
             .unwrap_err();
         assert!(matches!(err, ProtoError::Auth(_)));
+    }
+
+    /// Build an AUTHENTICATE_MESSAGE without a MIC field (72-byte header).
+    fn authenticate_message(
+        nt_response: &[u8],
+        user: &str,
+        domain: &str,
+        enc_key: &[u8],
+        f: u32,
+    ) -> Vec<u8> {
+        let lm = [0u8; 24];
+        let dom = utf16le(domain);
+        let usr = utf16le(user);
+        let ws = utf16le("CLIENT");
+        let fields: [&[u8]; 6] = [&lm, nt_response, &dom, &usr, &ws, enc_key];
+        let mut buf = NTLMSSP_SIGNATURE.to_vec();
+        buf.extend_from_slice(&MSG_AUTHENTICATE.to_le_bytes());
+        let mut off = 72u32;
+        for field in fields {
+            buf.extend_from_slice(&(field.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&(field.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&off.to_le_bytes());
+            off += field.len() as u32;
+        }
+        buf.extend_from_slice(&f.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 8]);
+        for field in fields {
+            buf.extend_from_slice(field);
+        }
+        buf
+    }
+
+    fn hex16(s: &str) -> [u8; 16] {
+        hex::decode(s).unwrap().try_into().unwrap()
+    }
+
+    /// MS-NLMP §4.2.4 NegotiateFlags.
+    const KAT_FLAGS: u32 = 0xe28a_8233;
+
+    /// MS-NLMP §4.2.4 end to end through the acceptor: NTLMv2 proof, then the
+    /// ExportedSessionKey recovered from EncryptedRandomSessionKey under key
+    /// exchange. Expected values (SessionBaseKey 8de40cca…, encrypted key
+    /// c5dad254…, RandomSessionKey 0x55×16) are the §4.2.4 ones; they were
+    /// re-derived with impacket's `ntlm.NTOWFv2` / `generateEncryptedSessionKey`.
+    #[test]
+    fn ntlmv2_key_exchange_known_answer() {
+        let mut srv = NtlmServer::new(
+            [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef],
+            NtlmTargetInfo::new("Server", "Domain", "Server", "", ""),
+            0,
+        );
+        let _ = srv.challenge();
+        let mut blob = vec![1, 1, 0, 0, 0, 0, 0, 0];
+        blob.extend_from_slice(&[0; 8]);
+        blob.extend_from_slice(&[0xaa; 8]);
+        blob.extend_from_slice(&[0; 4]);
+        blob.extend_from_slice(&[0x02, 0x00, 0x0c, 0x00]);
+        blob.extend_from_slice(&utf16le("Domain"));
+        blob.extend_from_slice(&[0x01, 0x00, 0x0c, 0x00]);
+        blob.extend_from_slice(&utf16le("Server"));
+        blob.extend_from_slice(&[0; 8]);
+        let mut nt_response = hex::decode("68cd0ab851e51c96aabc927bebef6a1c").unwrap();
+        nt_response.extend_from_slice(&blob);
+        let enc = hex::decode("c5dad2544fc9799094ce1ce90bc9d03e").unwrap();
+        let msg = authenticate_message(&nt_response, "User", "Domain", &enc, KAT_FLAGS);
+
+        let creds = UserCreds::from_password("Password");
+        let outcome = srv
+            .authenticate(&msg, |_, _| Some(creds.clone()))
+            .expect("auth");
+        assert_eq!(outcome.session_key, [0x55; 16]);
+        assert_eq!(outcome.negotiate_flags, KAT_FLAGS);
+
+        // Without KEY_EXCH the ExportedSessionKey is the SessionBaseKey.
+        let msg = authenticate_message(
+            &nt_response,
+            "User",
+            "Domain",
+            &[],
+            KAT_FLAGS & !flags::NTLMSSP_NEGOTIATE_KEY_EXCH,
+        );
+        let outcome = srv
+            .authenticate(&msg, |_, _| Some(creds.clone()))
+            .expect("auth");
+        assert_eq!(
+            outcome.session_key,
+            hex16("8de40ccadbc14a82f15cb0ad0de95ca3")
+        );
+    }
+
+    /// Signing/sealing keys from RandomSessionKey 0x55×16 with the §4.2.4
+    /// flags (the §4.2.4.1.4/5 values), and MACs with a fresh sealing
+    /// handle. Expected MACs computed with impacket `ntlm.SIGNKEY/SEALKEY/MAC`.
+    #[test]
+    fn session_security_known_answer() {
+        let s = NtlmSessionSecurity::new(KAT_FLAGS, &[0x55; 16]).unwrap();
+        assert_eq!(s.client_sign_key, hex16("4788dc861b4782f35d43fd98fe1a2d39"));
+        assert_eq!(s.client_seal_key, hex16("59f600973cc4960a25480a7c196e4c58"));
+        assert_eq!(s.server_sign_key, hex16("d04d6f10741041d1d246d64188d7a8ad"));
+        assert_eq!(s.server_seal_key, hex16("9355f3a957c1583d25c4c2f11e40390e"));
+
+        let plaintext = utf16le("Plaintext");
+        let m = mac(
+            KAT_FLAGS,
+            &s.client_sign_key,
+            &s.client_seal_key,
+            0,
+            &plaintext,
+        );
+        assert_eq!(m, hex16("0100000074d045342c4f1cd500000000"));
+        let no_kx = KAT_FLAGS & !flags::NTLMSSP_NEGOTIATE_KEY_EXCH;
+        let m = mac(no_kx, &s.client_sign_key, &s.client_seal_key, 0, &plaintext);
+        assert_eq!(m, hex16("0100000070352851f256430900000000"));
+
+        // SPNEGO mechListMIC over mechTypes = SEQUENCE { NTLMSSP OID }.
+        let mech_types = hex::decode("300c060a2b06010401823702020a").unwrap();
+        assert_eq!(
+            s.server_mac(0, &mech_types),
+            hex16("010000007dd6da05648a73ae00000000")
+        );
+        assert!(s.verify_client_mac(0, &mech_types, &hex16("0100000022a3984fefbb9c3200000000")));
+        assert!(!s.verify_client_mac(0, &mech_types, &hex16("010000007dd6da05648a73ae00000000")));
+    }
+
+    #[test]
+    fn session_security_needs_extended_session_security() {
+        let f = KAT_FLAGS & !flags::NTLMSSP_NEGOTIATE_EXTENDED_SESSIONSECURITY;
+        assert!(NtlmSessionSecurity::new(f, &[0x55; 16]).is_err());
     }
 
     #[test]

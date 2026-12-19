@@ -36,7 +36,7 @@ pub use backend::{
     BackendCapabilities, DirEntry, FileInfo, FileTimes, Handle, OpenIntent, OpenOptions,
     ShareBackend,
 };
-pub use builder::{Access, Share};
+pub use builder::{Access, Share, SmbServerBuilder};
 pub use error::{SmbError, SmbResult};
 #[cfg(feature = "localfs")]
 pub use fs::LocalFsBackend;
@@ -53,4 +53,6 @@ pub mod wire {
 mod tests {
     mod dynamic_config;
     mod memfs;
+    mod rename_replace;
+    mod signing;
 }

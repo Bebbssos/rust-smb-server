@@ -7,7 +7,7 @@
 use async_trait::async_trait;
 use std::time::SystemTime;
 
-use crate::error::SmbResult;
+use crate::error::{SmbError, SmbResult};
 use crate::path::SmbPath;
 
 // ---------------------------------------------------------------------------
@@ -168,6 +168,44 @@ pub trait ShareBackend: Send + Sync + 'static {
     /// Rename `from` to `to`. The backend must reject if `to` already exists.
     async fn rename(&self, from: &SmbPath, to: &SmbPath) -> SmbResult<()>;
 
+    /// Rename `from` to `to`, replacing an existing *file* at `to` — SET_INFO
+    /// `FileRenameInformation` with `ReplaceIfExists` set (`mv -f`, editors'
+    /// save-via-rename, Explorer "replace").
+    ///
+    /// The default emulates it on top of [`rename`](Self::rename) and
+    /// [`unlink`](Self::unlink): try the rename; if it collides, probe `to`
+    /// and fail with `AccessDenied` when it is a directory (MS-FSA: a
+    /// directory is never replaced), otherwise unlink it and rename again.
+    /// That is **not atomic** — a failure between the unlink and the second
+    /// rename leaves `to` deleted and `from` in place. Backends that can
+    /// replace atomically should override this.
+    async fn rename_replace(&self, from: &SmbPath, to: &SmbPath) -> SmbResult<()> {
+        match self.rename(from, to).await {
+            Err(SmbError::Exists) => {}
+            other => return other,
+        }
+        // Same name (or a case-only rename on a case-insensitive backend):
+        // the "existing target" is the source itself — never unlink it.
+        if same_name(from, to, self.capabilities().case_sensitive) {
+            return Err(SmbError::Exists);
+        }
+        let probe = OpenOptions {
+            read: true,
+            ..OpenOptions::default()
+        };
+        let target = match self.open(to, probe).await {
+            Err(SmbError::IsDirectory) => return Err(SmbError::AccessDenied),
+            other => other?,
+        };
+        let info = target.stat().await;
+        let _ = target.close().await;
+        if info?.is_directory {
+            return Err(SmbError::AccessDenied);
+        }
+        self.unlink(to).await?;
+        self.rename(from, to).await
+    }
+
     /// Static capabilities. The dispatcher consults these at TREE_CONNECT and
     /// uses `is_read_only` to clamp authz.
     fn capabilities(&self) -> BackendCapabilities;
@@ -175,8 +213,11 @@ pub trait ShareBackend: Send + Sync + 'static {
 
 /// A live open file or directory handle.
 ///
-/// One handle per `CREATE`. The handle is dropped when CLOSE arrives or the
-/// session goes away.
+/// One handle per `CREATE`. Every handle is consumed by exactly one of
+/// [`close`](Handle::close) (client CLOSE, LOGOFF, TREE_DISCONNECT) or
+/// [`close_on_disconnect`](Handle::close_on_disconnect) (connection lost,
+/// server shutdown, access revoked); the server never just drops one (short
+/// of the runtime cancelling the connection task).
 #[async_trait]
 pub trait Handle: Send + Sync {
     /// Read up to `len` bytes at `offset`. May return fewer.
@@ -218,6 +259,41 @@ pub trait Handle: Send + Sync {
         self.read(0, max_out).await
     }
 
-    /// Close the handle. Boxed self lets implementors consume internal state.
+    /// Close the handle on a client CLOSE (and on LOGOFF / TREE_DISCONNECT,
+    /// which close the client's remaining opens per MS-SMB2). Boxed self lets
+    /// implementors consume internal state.
+    ///
+    /// An error is reported to the client as the CLOSE status (via
+    /// [`SmbError::to_nt_status`]), so a backend that commits buffered
+    /// writes here (e.g. uploads the whole file) should return the commit
+    /// failure rather than swallow it. The handle is released either way.
     async fn close(self: Box<Self>) -> SmbResult<()>;
+
+    /// Close the handle because its connection went away (TCP drop, server
+    /// shutdown) or the server revoked it (share/user removed through
+    /// `ConfigHandle`) — i.e. **without** the client asking for it. The
+    /// client may have been cut off mid-write, so the content can be
+    /// incomplete.
+    ///
+    /// The default calls [`close`](Self::close), committing whatever was
+    /// written, which is right for backends that write through. Backends
+    /// that stage writes and commit on close should override this to discard
+    /// (or otherwise not publish) the staged data. Nobody receives the
+    /// result: the server logs an error at warn level.
+    async fn close_on_disconnect(self: Box<Self>) -> SmbResult<()> {
+        self.close().await
+    }
+}
+
+/// True when `a` and `b` name the same entry under the backend's case rules.
+fn same_name(a: &SmbPath, b: &SmbPath, case_sensitive: bool) -> bool {
+    let (a, b) = (a.components(), b.components());
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            if case_sensitive {
+                x == y
+            } else {
+                x.to_lowercase() == y.to_lowercase()
+            }
+        })
 }

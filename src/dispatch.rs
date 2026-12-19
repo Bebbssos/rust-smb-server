@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::proto::auth::ntlm::Identity;
-use crate::proto::crypto::{PreauthIntegrity, sign};
+use crate::proto::crypto::{PreauthIntegrity, SigningAlgo, sign};
 use crate::proto::header::{
     Command, HeaderTail, SMB2_FLAGS_ASYNC_COMMAND, SMB2_FLAGS_RELATED_OPERATIONS,
     SMB2_FLAGS_SERVER_TO_REDIR, SMB2_FLAGS_SIGNED, SMB2_HEADER_LEN, Smb2Header,
@@ -122,7 +122,10 @@ pub async fn dispatch_frame(
             next
         };
 
-        let mut sub_frame = available[..sub_len].to_vec();
+        // A signed element is verified as sent: keep the original bytes
+        // before related-operation inheritance patches ids into the copy.
+        let wire_frame = &available[..sub_len];
+        let mut sub_frame = wire_frame.to_vec();
         if req_hdr.flags & SMB2_FLAGS_RELATED_OPERATIONS != 0 {
             inherit_related_context(
                 &mut sub_frame,
@@ -136,9 +139,9 @@ pub async fn dispatch_frame(
         prev_session_id = req_hdr.session_id;
         prev_tree_id = req_hdr.tree_id().unwrap_or(0);
 
-        if let Some(response) = dispatch_one(server, conn, &sub_frame).await {
+        if let Some(response) = dispatch_one(server, conn, &sub_frame, wire_frame).await {
             if req_hdr.command == Command::Create {
-                prev_create_file_id = capture_create_file_id(&response);
+                prev_create_file_id = capture_create_file_id(&response.bytes);
             }
             responses.push(response);
         }
@@ -153,7 +156,7 @@ pub async fn dispatch_frame(
         return None;
     }
 
-    Some(stitch_responses(conn, responses).await)
+    Some(stitch_responses(responses))
 }
 
 fn inherit_related_context(
@@ -221,51 +224,30 @@ fn capture_create_file_id(response: &[u8]) -> Option<[u8; 16]> {
     Some(file_id)
 }
 
-async fn stitch_responses(conn: &Arc<Connection>, responses: Vec<Vec<u8>>) -> Vec<u8> {
+/// Chain the responses of a compound request. Every element but the last is
+/// padded to 8 bytes and gets a NextCommand; since that changes signed bytes,
+/// a signed non-final element is re-signed over its padded length
+/// (MS-SMB2 §3.3.4.1.1) with the key it was signed with.
+fn stitch_responses(responses: Vec<DispatchedResponse>) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut ranges = Vec::with_capacity(responses.len());
     let response_count = responses.len();
 
-    for (index, mut response) in responses.into_iter().enumerate() {
-        let start = out.len();
-        let actual_len = response.len();
+    for (index, response) in responses.into_iter().enumerate() {
+        let DispatchedResponse {
+            bytes: mut response,
+            signed_with,
+        } = response;
         if index + 1 < response_count {
-            let next = align_8(actual_len);
+            let next = align_8(response.len());
             response[0x14..0x18].copy_from_slice(&(next as u32).to_le_bytes());
+            response.resize(next, 0);
+            if let Some((key, algo)) = signed_with
+                && let Err(e) = sign(&mut response, &key, algo)
+            {
+                error!(error = %e, "failed to sign compound response");
+            }
         }
         out.extend_from_slice(&response);
-        ranges.push((start, actual_len));
-
-        if index + 1 < response_count {
-            out.resize(start + align_8(actual_len), 0);
-        }
-    }
-
-    let algo = *conn.signing_algo.read().await;
-    for (start, len) in ranges {
-        let flags = read_u32(&out, start + 0x10);
-        if flags & SMB2_FLAGS_SIGNED == 0 {
-            continue;
-        }
-
-        let session_id = read_u64(&out, start + 0x28);
-        let key = {
-            let sessions = conn.sessions.read().await;
-            sessions.get(&session_id).cloned()
-        };
-        let Some(session) = key else {
-            continue;
-        };
-        let session = session.read().await;
-        if matches!(session.identity, Identity::Anonymous) {
-            continue;
-        }
-        let signing_key = session.signing_key;
-        drop(session);
-
-        if let Err(e) = sign(&mut out[start..start + len], &signing_key, algo) {
-            error!(error = %e, "failed to sign compound response");
-        }
     }
 
     out
@@ -287,11 +269,22 @@ fn read_u64(buf: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes)
 }
 
+/// One response element, plus the key/algorithm it was signed with (if any)
+/// so compound stitching can re-sign it after patching NextCommand.
+struct DispatchedResponse {
+    bytes: Vec<u8>,
+    signed_with: Option<([u8; 16], SigningAlgo)>,
+}
+
+/// `frame` is the request as the handler sees it (related-operation ids
+/// already inherited); `wire_frame` is the element exactly as received,
+/// which is what the client signed and what the preauth hash absorbs.
 async fn dispatch_one(
     server: &Arc<ServerState>,
     conn: &Arc<Connection>,
     frame: &[u8],
-) -> Option<Vec<u8>> {
+    wire_frame: &[u8],
+) -> Option<DispatchedResponse> {
     let (req_hdr, body_bytes) = match Smb2Header::parse(frame) {
         Ok(p) => p,
         Err(e) => {
@@ -309,9 +302,13 @@ async fn dispatch_one(
     async move {
         debug!("dispatch start");
 
-        // Verify signature on incoming request (when applicable).
-        if let Err(status) = verify_request_signature(server, conn, &req_hdr, frame).await {
-            return Some(build_response_bytes(conn, &req_hdr, HandlerResponse::err(status)).await);
+        // Verify signature on incoming request (when applicable). The
+        // rejection is not signed: the request did not prove the key.
+        if let Err(status) = verify_request_signature(server, conn, &req_hdr, wire_frame).await {
+            let mut resp = HandlerResponse::err(status);
+            resp.skip_signing = true;
+            let (bytes, signed_with) = build_response_bytes(conn, &req_hdr, resp, None).await;
+            return Some(DispatchedResponse { bytes, signed_with });
         }
 
         // CANCEL is fire-and-forget — no response.
@@ -330,14 +327,18 @@ async fn dispatch_one(
                 .preauth
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            p.update(frame);
+            p.update(wire_frame);
         } else if cmd == Command::SessionSetup
             && dialect == Some(crate::proto::messages::Dialect::Smb311)
         {
             let mut p = take_session_preauth(conn, req_hdr.session_id).await;
-            p.update(frame);
+            p.update(wire_frame);
             session_preauth = Some(p);
         }
+
+        // The session's signing state as of the request: LOGOFF removes the
+        // session before its (signed) response is built.
+        let session_signing = session_signing_state(conn, req_hdr.session_id).await;
 
         let resp = handlers::dispatch_command(server, conn, &req_hdr, body_bytes).await;
 
@@ -361,7 +362,8 @@ async fn dispatch_one(
             }
         }
 
-        let bytes = build_response_bytes(conn, &req_hdr, resp).await;
+        let (bytes, signed_with) =
+            build_response_bytes(conn, &req_hdr, resp, session_signing).await;
 
         if cmd == Command::Negotiate {
             let mut p = conn
@@ -386,10 +388,31 @@ async fn dispatch_one(
             }
         }
 
-        Some(bytes)
+        Some(DispatchedResponse { bytes, signed_with })
     }
     .instrument(span)
     .await
+}
+
+/// Signing-relevant state of a session, captured for building its response.
+#[derive(Clone, Copy)]
+struct SessionSigning {
+    key: [u8; 16],
+    required: bool,
+    anonymous: bool,
+}
+
+async fn session_signing_state(conn: &Arc<Connection>, session_id: u64) -> Option<SessionSigning> {
+    if session_id == 0 {
+        return None;
+    }
+    let sess_arc = conn.sessions.read().await.get(&session_id).cloned()?;
+    let sess = sess_arc.read().await;
+    Some(SessionSigning {
+        key: sess.signing_key,
+        required: sess.signing_required,
+        anonymous: matches!(sess.identity, Identity::Anonymous),
+    })
 }
 
 async fn take_session_preauth(conn: &Arc<Connection>, session_id: u64) -> PreauthIntegrity {
@@ -442,7 +465,12 @@ async fn verify_request_signature(
             warn!(error = %e, "request signature verification failed");
             return Err(ntstatus::STATUS_ACCESS_DENIED);
         }
-    } else if hdr.command != Command::SessionSetup {
+    } else if !matches!(
+        hdr.command,
+        // Exempt from Session.SigningRequired, as in Samba: no session
+        // context (NEGOTIATE/SESSION_SETUP/ECHO), or no response (CANCEL).
+        Command::SessionSetup | Command::Echo | Command::Cancel
+    ) {
         let sess = sess_arc.read().await;
         let need = sess.signing_required && !matches!(sess.identity, Identity::Anonymous);
         drop(sess);
@@ -455,12 +483,15 @@ async fn verify_request_signature(
 }
 
 /// Build the final on-the-wire bytes: header + body, with signing applied
-/// when the session has a key.
+/// when the session has a key. `prior_session` is the session's state before
+/// the handler ran, used when the handler removed it (LOGOFF). Returns the
+/// bytes and the key/algorithm they were signed with.
 async fn build_response_bytes(
     conn: &Arc<Connection>,
     req_hdr: &Smb2Header,
     handler_resp: HandlerResponse,
-) -> Vec<u8> {
+    prior_session: Option<SessionSigning>,
+) -> (Vec<u8>, Option<([u8; 16], SigningAlgo)>) {
     let mut hdr = *req_hdr;
     hdr.flags |= SMB2_FLAGS_SERVER_TO_REDIR;
     hdr.flags &= !SMB2_FLAGS_ASYNC_COMMAND;
@@ -484,19 +515,17 @@ async fn build_response_bytes(
     let mut should_sign = false;
     let mut key = [0u8; 16];
     let algo = *conn.signing_algo.read().await;
-    if !handler_resp.skip_signing
-        && hdr.session_id != 0
-        && (request_was_signed || is_session_setup_success)
-    {
-        let sessions = conn.sessions.read().await;
-        if let Some(sess_arc) = sessions.get(&hdr.session_id) {
-            let sess = sess_arc.read().await;
-            let is_anon = matches!(sess.identity, Identity::Anonymous);
+    if !handler_resp.skip_signing && hdr.session_id != 0 {
+        let current = session_signing_state(conn, hdr.session_id).await;
+        if let Some(sess) = current.or(prior_session) {
             let is_guest_response = is_session_setup_success
                 && handler_resp.body.len() >= 4
                 && (handler_resp.body[2] & 0x01) != 0;
-            if !is_anon && !is_guest_response && sess.signing_key != [0u8; 16] {
-                key = sess.signing_key;
+            // MS-SMB2 §3.3.4.1.1: sign when the request was signed or the
+            // session requires signing.
+            let wanted = request_was_signed || is_session_setup_success || sess.required;
+            if wanted && !sess.anonymous && !is_guest_response && sess.key != [0u8; 16] {
+                key = sess.key;
                 should_sign = true;
             }
         }
@@ -509,14 +538,17 @@ async fn build_response_bytes(
     let mut out = Vec::with_capacity(SMB2_HEADER_LEN + handler_resp.body.len());
     if let Err(e) = hdr.write(&mut out) {
         error!(error = %e, "failed to encode response header");
-        return Vec::new();
+        return (Vec::new(), None);
     }
     out.extend_from_slice(&handler_resp.body);
 
-    if should_sign && let Err(e) = sign(&mut out, &key, algo) {
-        error!(error = %e, "failed to sign response");
+    if should_sign {
+        if let Err(e) = sign(&mut out, &key, algo) {
+            error!(error = %e, "failed to sign response");
+        }
+        return (out, Some((key, algo)));
     }
-    out
+    (out, None)
 }
 
 /// Detect and answer an SMB1 multi-protocol NEGOTIATE_REQUEST.
@@ -594,7 +626,7 @@ async fn handle_smb1_multi_protocol(
         ..Default::default()
     };
     let resp = handlers::negotiate::multi_protocol_response(server, conn, chosen).await;
-    Some(build_response_bytes(conn, &req_hdr, resp).await)
+    Some(build_response_bytes(conn, &req_hdr, resp, None).await.0)
 }
 
 #[cfg(test)]

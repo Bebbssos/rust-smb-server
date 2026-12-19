@@ -173,6 +173,9 @@ fn write_tlv(tag: u8, content: &[u8], out: &mut Vec<u8>) {
 pub struct NegTokenInit {
     /// List of mechanism OIDs (each entry is the OID content bytes, no 0x06 tag).
     pub mech_types: Vec<Vec<u8>>,
+    /// The `MechTypeList` exactly as received (the SEQUENCE TLV inside
+    /// `[0]`): what both sides' `mechListMIC` is computed over (RFC 4178 §5).
+    pub mech_types_der: Vec<u8>,
     /// `mechToken [2]` if present — typically the NTLMSSP NEGOTIATE_MESSAGE bytes.
     pub mech_token: Option<Vec<u8>>,
 }
@@ -213,6 +216,7 @@ fn parse_neg_token_init_body(inner: &[u8]) -> ProtoResult<NegTokenInit> {
     let (seq_body, _) = read_tlv(inner, 0, TAG_SEQUENCE)?;
     let mut pos = 0usize;
     let mut mech_types: Vec<Vec<u8>> = Vec::new();
+    let mut mech_types_der: Vec<u8> = Vec::new();
     let mut mech_token: Option<Vec<u8>> = None;
 
     while pos < seq_body.len() {
@@ -220,7 +224,8 @@ fn parse_neg_token_init_body(inner: &[u8]) -> ProtoResult<NegTokenInit> {
         match tag {
             TAG_CTX_0 => {
                 // mechTypes [0] MechTypeList ::= SEQUENCE OF MechType (OID)
-                let (mt_seq, _) = read_tlv(content, 0, TAG_SEQUENCE)?;
+                let (mt_seq, mt_end) = read_tlv(content, 0, TAG_SEQUENCE)?;
+                mech_types_der = content[..mt_end].to_vec();
                 let mut p = 0usize;
                 while p < mt_seq.len() {
                     let (oid, e) = read_tlv(mt_seq, p, TAG_OBJECT)?;
@@ -248,6 +253,7 @@ fn parse_neg_token_init_body(inner: &[u8]) -> ProtoResult<NegTokenInit> {
 
     Ok(NegTokenInit {
         mech_types,
+        mech_types_der,
         mech_token,
     })
 }
@@ -495,6 +501,8 @@ mod tests {
         assert_eq!(dec.mech_types.len(), 1);
         assert_eq!(dec.mech_types[0], OID_NTLMSSP);
         assert_eq!(dec.mech_token.as_deref(), Some(&inner_token[..]));
+        // The mechListMIC input is the MechTypeList SEQUENCE as sent.
+        assert_eq!(dec.mech_types_der, mts_seq);
     }
 
     #[test]

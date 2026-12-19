@@ -41,6 +41,17 @@ pub async fn handle(
         Some(o) => o,
         None => return HandlerResponse::err(ntstatus::STATUS_FILE_CLOSED),
     };
+    // A zero-length WRITE changes nothing (MS-FSA): answer Count=0 without
+    // involving the backend.
+    if req.length == 0 {
+        let open = open_arc.read().await;
+        if open.handle.is_none() {
+            return HandlerResponse::err(ntstatus::STATUS_FILE_CLOSED);
+        }
+        let mut buf = Vec::new();
+        WriteResponse::new(0).write_to(&mut buf).expect("encode");
+        return HandlerResponse::ok(buf);
+    }
     let result = {
         let open = open_arc.read().await;
         match open.handle.as_ref() {

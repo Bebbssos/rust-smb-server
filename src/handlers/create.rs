@@ -10,7 +10,7 @@ use crate::backend::{OpenIntent, OpenOptions};
 use crate::builder::Access;
 use crate::conn::state::{Connection, Open};
 use crate::dispatch::HandlerResponse;
-use crate::handlers::shared::lookup_session_tree;
+use crate::handlers::shared::{dir_has_entries, lookup_session_tree, session_open_count};
 use crate::ntstatus;
 use crate::path::SmbPath;
 use crate::server::ServerState;
@@ -46,7 +46,7 @@ const FILE_OPENED: u32 = 0x0000_0001;
 const FILE_CREATED: u32 = 0x0000_0002;
 
 pub async fn handle(
-    _server: &Arc<ServerState>,
+    server: &Arc<ServerState>,
     conn: &Arc<Connection>,
     hdr: &Smb2Header,
     body: &[u8],
@@ -60,6 +60,11 @@ pub async fn handle(
         Ok(t) => t,
         Err(s) => return HandlerResponse::err(s),
     };
+    let max_opens = server.config.limits.max_opens_per_session;
+    if session_open_count(conn, hdr.session_id).await >= max_opens {
+        warn!(limit = max_opens, "too many open handles on session");
+        return HandlerResponse::err(ntstatus::STATUS_TOO_MANY_OPENED_FILES);
+    }
     let tree = tree_arc.read().await;
     let granted = tree.granted_access;
     let backend = tree.share.backend.clone();
@@ -149,6 +154,13 @@ pub async fn handle(
             return HandlerResponse::err(e.to_nt_status());
         }
     };
+
+    // Delete-on-close of a non-empty directory fails here, at CREATE, like
+    // real servers — not silently at CLOSE.
+    if delete_on_close && info.is_directory && dir_has_entries(handle.as_ref()).await {
+        let _ = handle.close().await;
+        return HandlerResponse::err(ntstatus::STATUS_DIRECTORY_NOT_EMPTY);
+    }
 
     // Allocate FileId, register Open.
     let tree = tree_arc.write().await;

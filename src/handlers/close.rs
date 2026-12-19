@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use crate::proto::header::Smb2Header;
 use crate::proto::messages::{CloseRequest, CloseResponse};
-use tracing::debug;
+use tracing::warn;
 
-use crate::conn::state::Connection;
+use crate::conn::state::{CloseKind, Connection, release_open};
 use crate::dispatch::HandlerResponse;
 use crate::handlers::shared::lookup_session_tree;
 use crate::ntstatus;
@@ -38,17 +38,13 @@ pub async fn handle(
         None => return HandlerResponse::err(ntstatus::STATUS_FILE_CLOSED),
     };
 
-    // Pull state out, close the handle, then optionally unlink.
-    let mut open = open_arc.write().await;
-    let handle = open.handle.take();
-    let path = open.last_path.clone();
-    let delete_on_close = open.delete_on_close;
+    let backend = tree_arc.read().await.share.backend.clone();
     let want_attrs = req.flags & FLAG_POSTQUERY_ATTRIB != 0;
-    drop(open);
+    let mut open = open_arc.write().await;
 
     // Stat before closing if needed.
     let info_before_close = if want_attrs {
-        if let Some(h) = handle.as_ref() {
+        if let Some(h) = open.handle.as_ref() {
             h.stat().await.ok()
         } else {
             None
@@ -56,17 +52,15 @@ pub async fn handle(
     } else {
         None
     };
-    if let Some(h) = handle {
-        let _ = h.close().await;
+    // Close the handle (where a backend commits buffered writes) and run a
+    // pending delete-on-close. The open is already out of the table, so it
+    // is released whatever happens; a failure is the client's CLOSE status —
+    // swallowing it would report a failed upload/delete as success.
+    if let Err(e) = release_open(&backend, &mut open, CloseKind::Client).await {
+        warn!(path = %open.last_path, error = %e, "close failed");
+        return HandlerResponse::err(e.to_nt_status());
     }
-    if delete_on_close {
-        let tree = tree_arc.read().await;
-        let backend = tree.share.backend.clone();
-        drop(tree);
-        if let Err(e) = backend.unlink(&path).await {
-            debug!(error = %e, "delete-on-close unlink failed");
-        }
-    }
+    drop(open);
 
     let resp = CloseResponse {
         structure_size: 60,

@@ -5,6 +5,9 @@ use std::sync::Arc;
 use crate::proto::header::Smb2Header;
 use crate::proto::messages::FileId;
 use tokio::sync::RwLock;
+use tracing::debug;
+
+use crate::backend::Handle;
 
 use crate::conn::state::{Connection, Open, Session, TreeConnect};
 use crate::ntstatus;
@@ -43,4 +46,36 @@ pub async fn lookup_open(
     let tree = tree.read().await;
     let opens = tree.opens.read().await;
     opens.get(&file_id).cloned()
+}
+
+/// Whether a directory open still has entries — the check real servers make
+/// when delete disposition is set (SET_INFO `FileDispositionInformation`,
+/// `FILE_DELETE_ON_CLOSE` at CREATE), failing that request with
+/// `STATUS_DIRECTORY_NOT_EMPTY` rather than letting the delete fail unseen at
+/// CLOSE. A listing error answers `false`: the unlink at CLOSE still refuses
+/// a non-empty directory and its failure is reported there.
+pub async fn dir_has_entries(handle: &dyn Handle) -> bool {
+    match handle.list_dir(None).await {
+        Ok(entries) => entries
+            .iter()
+            .any(|e| e.info.name != "." && e.info.name != ".."),
+        Err(e) => {
+            debug!(error = %e, "listing for the delete-disposition check failed");
+            false
+        }
+    }
+}
+
+/// Open handles held by a session across all its trees (0 if it is gone).
+pub async fn session_open_count(conn: &Arc<Connection>, sid: u64) -> usize {
+    let Ok(sess_arc) = lookup_session(conn, sid).await else {
+        return 0;
+    };
+    let sess = sess_arc.read().await;
+    let trees = sess.trees.read().await;
+    let mut n = 0;
+    for tree_arc in trees.values() {
+        n += tree_arc.read().await.opens.read().await.len();
+    }
+    n
 }
