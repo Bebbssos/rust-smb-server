@@ -25,8 +25,12 @@ pub async fn handle(
     if lookup_session(conn, hdr.session_id).await.is_err() {
         return HandlerResponse::err(ntstatus::STATUS_USER_SESSION_DELETED);
     }
-    if !conn.close_tree(hdr.session_id, tid).await {
-        return HandlerResponse::err(ntstatus::STATUS_NETWORK_NAME_DELETED);
+    match conn.close_tree(hdr.session_id, tid).await {
+        None => return HandlerResponse::err(ntstatus::STATUS_NETWORK_NAME_DELETED),
+        // The tree and its handles are released either way; a failed close
+        // (e.g. a commit) is reported like it would be on CLOSE.
+        Some(Err(e)) => return HandlerResponse::err(e.to_nt_status()),
+        Some(Ok(())) => {}
     }
     let mut buf = Vec::new();
     TreeDisconnectResponse::default()

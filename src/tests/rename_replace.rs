@@ -48,14 +48,50 @@ async fn never_replaces_a_directory() {
 }
 
 /// Renaming onto its own name (or a case variant on a case-insensitive
-/// backend) must not unlink the "existing target" — it is the source.
+/// backend) is a successful no-op — and must never unlink the "existing
+/// target", which is the source itself.
 #[tokio::test]
-async fn never_unlinks_the_source_itself() {
+async fn same_name_is_a_noop_that_never_unlinks() {
     let b = MemFsBackend::new().with_file("a.txt", b"keep");
+    b.rename_replace(&p("a.txt"), &p("a.txt")).await.unwrap();
+    assert_eq!(contents(&b, "a.txt").await.as_deref(), Some(&b"keep"[..]));
+    // MemFs is case-insensitive by its capabilities.
+    b.rename_replace(&p("a.txt"), &p("A.TXT")).await.unwrap();
+    assert_eq!(contents(&b, "a.txt").await.as_deref(), Some(&b"keep"[..]));
+}
+
+/// A source that no longer exists (e.g. renamed or deleted through another
+/// handle, so SET_INFO's remembered path is stale) fails with the source's
+/// NotFound and leaves the target alone.
+#[tokio::test]
+async fn missing_source_leaves_target_untouched() {
+    let b = MemFsBackend::new().with_file("b.txt", b"precious");
     let err = b
-        .rename_replace(&p("a.txt"), &p("a.txt"))
+        .rename_replace(&p("gone.txt"), &p("b.txt"))
         .await
         .unwrap_err();
-    assert!(matches!(err, SmbError::Exists), "{err:?}");
-    assert_eq!(contents(&b, "a.txt").await.as_deref(), Some(&b"keep"[..]));
+    assert!(matches!(err, SmbError::NotFound), "{err:?}");
+    assert_eq!(
+        contents(&b, "b.txt").await.as_deref(),
+        Some(&b"precious"[..])
+    );
+}
+
+/// A directory never replaces an existing file (MS-FSA: access denied).
+#[tokio::test]
+async fn directory_source_never_replaces_a_file() {
+    let b = MemFsBackend::new().with_file("b.txt", b"precious");
+    let dir = OpenOptions {
+        directory: true,
+        intent: OpenIntent::Create,
+        ..OpenOptions::default()
+    };
+    b.open(&p("d"), dir).await.unwrap().close().await.unwrap();
+    let err = b.rename_replace(&p("d"), &p("b.txt")).await.unwrap_err();
+    assert!(matches!(err, SmbError::AccessDenied), "{err:?}");
+    assert_eq!(
+        contents(&b, "b.txt").await.as_deref(),
+        Some(&b"precious"[..])
+    );
+    assert!(b.open(&p("d"), dir).await.is_ok(), "source dir kept");
 }

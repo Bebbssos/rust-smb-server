@@ -172,34 +172,45 @@ pub trait ShareBackend: Send + Sync + 'static {
     /// `FileRenameInformation` with `ReplaceIfExists` set (`mv -f`, editors'
     /// save-via-rename, Explorer "replace").
     ///
-    /// The default emulates it on top of [`rename`](Self::rename) and
-    /// [`unlink`](Self::unlink): try the rename; if it collides, probe `to`
-    /// and fail with `AccessDenied` when it is a directory (MS-FSA: a
-    /// directory is never replaced), otherwise unlink it and rename again.
-    /// That is **not atomic** — a failure between the unlink and the second
-    /// rename leaves `to` deleted and `from` in place. Backends that can
-    /// replace atomically should override this.
+    /// Required semantics (MS-FSA), whichever implementation is used:
+    ///
+    /// - `from` missing → the source's `NotFound`, with `to` untouched;
+    /// - `to` is a directory, or `from` is a directory and `to` exists →
+    ///   `AccessDenied` (a directory is never replaced, nor replaces a file);
+    /// - `from` and `to` name the same entry under the backend's case rule
+    ///   ([`BackendCapabilities::case_sensitive`]) → a successful no-op that
+    ///   never unlinks anything.
+    ///
+    /// **The default is emulated and not atomic.** It probes `from` (fails
+    /// as above if it is gone), tries [`rename`](Self::rename), and on
+    /// `Exists` probes `to`, [`unlink`](Self::unlink)s it and renames again.
+    /// The probes are not a lock: if the second rename fails (I/O error, or
+    /// `from` removed concurrently between the probe and the rename), `to`
+    /// has already been deleted and its old content is lost, while `from`
+    /// stays where it was. Backends that can replace in one step — a
+    /// `rename(2)`, a server-side move with an overwrite flag — should
+    /// override this (the bundled `LocalFsBackend` does).
     async fn rename_replace(&self, from: &SmbPath, to: &SmbPath) -> SmbResult<()> {
+        // The source must exist before anything is unlinked: a stale path
+        // (renamed/deleted through another handle) must not cost the target.
+        let from_is_dir = probe_is_dir(self, from).await?;
+        // Same name (or a case-only variant on a case-insensitive backend):
+        // the "existing target" is the source itself — never unlink it.
+        if same_name(from, to, self.capabilities().case_sensitive) {
+            return Ok(());
+        }
         match self.rename(from, to).await {
             Err(SmbError::Exists) => {}
             other => return other,
         }
-        // Same name (or a case-only rename on a case-insensitive backend):
-        // the "existing target" is the source itself — never unlink it.
-        if same_name(from, to, self.capabilities().case_sensitive) {
-            return Err(SmbError::Exists);
+        match probe_is_dir(self, to).await {
+            Ok(true) => return Err(SmbError::AccessDenied),
+            Ok(false) => {}
+            // The target vanished since the collision: nothing to replace.
+            Err(SmbError::NotFound) => return self.rename(from, to).await,
+            Err(e) => return Err(e),
         }
-        let probe = OpenOptions {
-            read: true,
-            ..OpenOptions::default()
-        };
-        let target = match self.open(to, probe).await {
-            Err(SmbError::IsDirectory) => return Err(SmbError::AccessDenied),
-            other => other?,
-        };
-        let info = target.stat().await;
-        let _ = target.close().await;
-        if info?.is_directory {
+        if from_is_dir {
             return Err(SmbError::AccessDenied);
         }
         self.unlink(to).await?;
@@ -213,11 +224,16 @@ pub trait ShareBackend: Send + Sync + 'static {
 
 /// A live open file or directory handle.
 ///
-/// One handle per `CREATE`. Every handle is consumed by exactly one of
-/// [`close`](Handle::close) (client CLOSE, LOGOFF, TREE_DISCONNECT) or
-/// [`close_on_disconnect`](Handle::close_on_disconnect) (connection lost,
-/// server shutdown, access revoked); the server never just drops one (short
-/// of the runtime cancelling the connection task).
+/// One handle per `CREATE`. The server consumes every handle through exactly
+/// one of:
+///
+/// - [`close`](Handle::close) — the client asked for the release: CLOSE, or
+///   LOGOFF / TREE_DISCONNECT closing its remaining opens; or
+/// - [`close_on_disconnect`](Handle::close_on_disconnect) — the client did
+///   not: its connection dropped, the server is shutting down, or access was
+///   revoked through `ConfigHandle` (share/user removed, mode changed).
+///
+/// The server never calls both, and never calls either twice.
 #[async_trait]
 pub trait Handle: Send + Sync {
     /// Read up to `len` bytes at `offset`. May return fewer.
@@ -254,7 +270,12 @@ pub trait Handle: Send + Sync {
     /// meaningful for named-pipe-style handles (e.g. the `srvsvc` RPC
     /// pipe on `IPC$`); the default implementation composes `write_owned`
     /// and `read` so ordinary file backends don't need to think about it.
-    async fn transceive(&self, offset: u64, data: Vec<u8>, max_out: u32) -> SmbResult<bytes::Bytes> {
+    async fn transceive(
+        &self,
+        offset: u64,
+        data: Vec<u8>,
+        max_out: u32,
+    ) -> SmbResult<bytes::Bytes> {
         self.write_owned(offset, data).await?;
         self.read(0, max_out).await
     }
@@ -263,30 +284,56 @@ pub trait Handle: Send + Sync {
     /// which close the client's remaining opens per MS-SMB2). Boxed self lets
     /// implementors consume internal state.
     ///
-    /// An error is reported to the client as the CLOSE status (via
-    /// [`SmbError::to_nt_status`]), so a backend that commits buffered
-    /// writes here (e.g. uploads the whole file) should return the commit
-    /// failure rather than swallow it. The handle is released either way.
+    /// An error is reported to the client (via [`SmbError::to_nt_status`])
+    /// as the CLOSE status — or, for LOGOFF / TREE_DISCONNECT, as that
+    /// response's status (the first failure if several handles fail). So a
+    /// backend that commits buffered writes here (e.g. uploads the whole
+    /// file) should return the commit failure rather than swallow it. The
+    /// handle is released either way.
     async fn close(self: Box<Self>) -> SmbResult<()>;
 
-    /// Close the handle because its connection went away (TCP drop, server
-    /// shutdown) or the server revoked it (share/user removed through
-    /// `ConfigHandle`) — i.e. **without** the client asking for it. The
-    /// client may have been cut off mid-write, so the content can be
-    /// incomplete.
+    /// Release the handle without the client asking for it: its
+    /// connection dropped, the server is shutting down, or access was
+    /// revoked through `ConfigHandle`. The client may have been cut off in
+    /// the middle of writing, so the content can be incomplete.
     ///
-    /// The default calls [`close`](Self::close), committing whatever was
-    /// written, which is right for backends that write through. Backends
-    /// that stage writes and commit on close should override this to discard
-    /// (or otherwise not publish) the staged data. Nobody receives the
+    /// **The default does not commit**: it drops the handle (running its
+    /// `Drop`) without calling [`close`](Self::close), and returns `Ok`.
+    /// That is right for write-through backends, where dropping is
+    /// equivalent to closing, and the safe choice for backends that stage
+    /// writes and commit in `close` — a client killed mid-copy must not
+    /// publish a truncated file over the good one. Such a backend only needs
+    /// its staged state's `Drop` to discard it.
+    ///
+    /// Override this when the backend must do async cleanup (e.g. abort a
+    /// remote multipart upload), or deliberately wants to commit what was
+    /// written on an abrupt disconnect (call `self.close()` then). A pending
+    /// delete-on-close is still honoured afterwards: the server unlinks the
+    /// path whichever way the handle was released. Nobody receives the
     /// result: the server logs an error at warn level.
     async fn close_on_disconnect(self: Box<Self>) -> SmbResult<()> {
-        self.close().await
+        drop(self);
+        Ok(())
     }
 }
 
+/// Whether `path` is a directory, probing it with a read-only open.
+async fn probe_is_dir<B: ShareBackend + ?Sized>(backend: &B, path: &SmbPath) -> SmbResult<bool> {
+    let probe = OpenOptions {
+        read: true,
+        ..OpenOptions::default()
+    };
+    let handle = match backend.open(path, probe).await {
+        Err(SmbError::IsDirectory) => return Ok(true),
+        other => other?,
+    };
+    let info = handle.stat().await;
+    let _ = handle.close().await;
+    Ok(info?.is_directory)
+}
+
 /// True when `a` and `b` name the same entry under the backend's case rules.
-fn same_name(a: &SmbPath, b: &SmbPath, case_sensitive: bool) -> bool {
+pub(crate) fn same_name(a: &SmbPath, b: &SmbPath, case_sensitive: bool) -> bool {
     let (a, b) = (a.components(), b.components());
     a.len() == b.len()
         && a.iter().zip(b).all(|(x, y)| {

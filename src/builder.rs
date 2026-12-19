@@ -187,6 +187,19 @@ impl SmbServerBuilder {
 
     /// Cap on concurrent connections that have not yet established a
     /// session (default 64).
+    ///
+    /// There is **no per-address accounting**: a single host can open
+    /// connections until it holds every slot, after which further clients
+    /// (legitimate ones included) are refused until a slot frees up — at
+    /// the latest after [`handshake_timeout`](Self::handshake_timeout). If
+    /// the listener is reachable by untrusted hosts, put the server behind a
+    /// firewall that limits connections per source, or raise this cap.
+    ///
+    /// On a server with a public share, anonymous logon is allowed, and an
+    /// anonymous session counts as an established session: the connection
+    /// leaves this cap and is no longer subject to
+    /// [`max_preauth_frame_size`](Self::max_preauth_frame_size) or
+    /// [`handshake_timeout`](Self::handshake_timeout).
     pub fn max_unauthenticated_connections(mut self, n: usize) -> Self {
         self.limits.max_unauthenticated_connections = n;
         self
@@ -194,20 +207,26 @@ impl SmbServerBuilder {
 
     /// Largest frame accepted before a session is established (default
     /// 64 KiB). A larger length prefix drops the connection before the body
-    /// is read or allocated.
+    /// is read or allocated. Once any session exists on the connection —
+    /// including an anonymous one, which any client can establish when a
+    /// share is public — the full protocol maximum applies.
     pub fn max_preauth_frame_size(mut self, bytes: u32) -> Self {
         self.limits.max_preauth_frame_size = bytes;
         self
     }
 
     /// Time a connection gets from accept to an established session
-    /// (default 30 s) before it is dropped.
+    /// (default 30 s) before it is dropped. An anonymous session (possible
+    /// when a share is public) ends the handshake like any other, so it
+    /// lifts this deadline too.
     pub fn handshake_timeout(mut self, timeout: Duration) -> Self {
         self.limits.handshake_timeout = timeout;
         self
     }
 
-    /// Cap on established sessions per connection (default 64).
+    /// Cap on sessions per connection (default 64), counting both
+    /// established sessions and authentications still in progress (a
+    /// first SESSION_SETUP leg awaiting its second).
     pub fn max_sessions_per_connection(mut self, n: usize) -> Self {
         self.limits.max_sessions_per_connection = n;
         self

@@ -139,7 +139,11 @@ pub async fn dispatch_frame(
         prev_session_id = req_hdr.session_id;
         prev_tree_id = req_hdr.tree_id().unwrap_or(0);
 
-        if let Some(response) = dispatch_one(server, conn, &sub_frame, wire_frame).await {
+        let dispatched = dispatch_one(server, conn, &sub_frame, wire_frame).await;
+        if conn.disconnect_requested() {
+            return None;
+        }
+        if let Some(response) = dispatched {
             if req_hdr.command == Command::Create {
                 prev_create_file_id = capture_create_file_id(&response.bytes);
             }
@@ -318,6 +322,15 @@ async fn dispatch_one(
         }
 
         let dialect = *conn.dialect.read().await;
+        // MS-SMB2 3.3.5.4: NEGOTIATE on a connection whose negotiation has
+        // completed → disconnect, no reply. (The SMB1 multi-protocol
+        // bootstrap does not set the dialect, so the one SMB2 NEGOTIATE that
+        // follows it still gets here with `None`.)
+        if cmd == Command::Negotiate && dialect.is_some() {
+            warn!("NEGOTIATE on an already negotiated connection; disconnecting");
+            conn.request_disconnect();
+            return None;
+        }
         let mut session_preauth = None;
 
         // 3.1.1 preauth is connection-scoped for NEGOTIATE, then per
@@ -571,6 +584,13 @@ async fn handle_smb1_multi_protocol(
 ) -> Option<Vec<u8>> {
     if frame.len() < 35 || frame[0..4] != [0xFF, b'S', b'M', b'B'] || frame[4] != 0x72 {
         return None;
+    }
+    // An SMB1 NEGOTIATE after the SMB2 negotiation completed: disconnect
+    // without a reply, as for a repeated SMB2 NEGOTIATE.
+    if conn.dialect.read().await.is_some() {
+        warn!("SMB1 NEGOTIATE on an already negotiated connection; disconnecting");
+        conn.request_disconnect();
+        return Some(Vec::new());
     }
     let body_start = 33; // 32-byte header + 1-byte WordCount(=0)
     let byte_count = u16::from_le_bytes([frame[body_start], frame[body_start + 1]]) as usize;

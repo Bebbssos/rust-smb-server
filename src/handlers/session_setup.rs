@@ -119,8 +119,11 @@ pub async fn handle(
             }
         }
 
+        // Sessions in progress count against the cap too, so a client
+        // cannot open many first legs and complete them all past it.
         let max_sessions = server.config.limits.max_sessions_per_connection;
-        if conn.sessions.read().await.len() >= max_sessions {
+        let in_use = conn.sessions.read().await.len() + conn.pending_auths.read().await.len();
+        if in_use >= max_sessions {
             warn!(limit = max_sessions, "too many sessions on connection");
             return HandlerResponse::err(ntstatus::STATUS_INSUFFICIENT_RESOURCES);
         }

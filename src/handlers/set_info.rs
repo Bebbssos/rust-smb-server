@@ -126,6 +126,11 @@ pub async fn handle(
                 Err(_) => return HandlerResponse::err(ntstatus::STATUS_OBJECT_NAME_INVALID),
             };
             let replace_if_exists = buffer[0] != 0;
+            // The path this open was made with (or last renamed to through
+            // it). Renames/deletes through *other* handles are not tracked,
+            // so it can be stale; the backend then reports the source's
+            // NotFound and must leave the target alone (see
+            // `ShareBackend::rename_replace`).
             let from = open_arc.read().await.last_path.clone();
             let renamed = if replace_if_exists {
                 backend.rename_replace(&from, &new_path).await

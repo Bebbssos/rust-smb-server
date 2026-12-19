@@ -69,6 +69,12 @@ pub async fn handle(
     // 3.1.1: answer SIGNING_CAPABILITIES only if the client sent it, with
     // the first of its algorithms we implement (AES-GMAC is not, so it is
     // never chosen); without the context 3.1.1 signs with AES-CMAC.
+    // MS-SMB2 3.3.5.4: "If the server does not support any of the signing
+    // algorithms provided by the client, Connection.SigningAlgorithmId MUST
+    // be set to 1 (AES-CMAC)", and the response context carries
+    // Connection.SigningAlgorithmId — so a GMAC-only offer is answered with
+    // AES-CMAC (not a failed negotiate), even though the client did not
+    // list it.
     let client_signing = if dialect == Dialect::Smb311 {
         client_signing_algorithms(&req, body)
     } else {

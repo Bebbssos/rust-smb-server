@@ -38,9 +38,10 @@ pub async fn connection_loop(
     debug!(?reader_result, "reader exited");
     // Wait for writer to drain.
     let _ = writer_handle.await;
-    // Release whatever the client left open — through the backend, so a
-    // backend staging writes learns the handle is gone (see
-    // `Handle::close_on_disconnect`) instead of it being silently dropped.
+    // Release whatever the client left open through
+    // `Handle::close_on_disconnect` (by default a plain drop, which never
+    // commits a write the client may not have finished), and run any
+    // pending delete-on-close.
     let sessions = conn.close_all_sessions().await;
     if sessions > 0 {
         debug!(sessions, "released sessions left by the client");

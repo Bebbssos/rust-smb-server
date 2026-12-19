@@ -67,24 +67,48 @@ pub async fn reader_task(
     let limits = &server.config.limits;
     let handshake_deadline = Instant::now() + limits.handshake_timeout;
     loop {
+        // Register for the shutdown notification before checking the flag,
+        // so a `shutdown()` between the two is not missed.
+        let shutdown = server.shutdown.notified();
+        tokio::pin!(shutdown);
+        shutdown.as_mut().enable();
+        if server
+            .shutting_down
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            debug!("server shutting down; dropping connection");
+            return Ok(());
+        }
         // Until a session exists the peer is unknown: small frames only, and
         // the whole handshake must finish before the deadline (this also
         // bounds a slow drip of a single frame).
-        let read = if slot.is_unauthenticated() {
-            match timeout_at(
-                handshake_deadline,
-                read_one_frame(&mut reader, limits.max_preauth_frame_size),
-            )
-            .await
-            {
-                Ok(r) => r,
-                Err(_) => {
-                    warn!("no session established within the handshake timeout; dropping");
-                    return Ok(());
-                }
+        let unauthenticated = slot.is_unauthenticated();
+        let frame_read = async {
+            if unauthenticated {
+                timeout_at(
+                    handshake_deadline,
+                    read_one_frame(&mut reader, limits.max_preauth_frame_size),
+                )
+                .await
+                .ok()
+            } else {
+                Some(read_one_frame(&mut reader, MAX_FRAME_PAYLOAD).await)
             }
-        } else {
-            read_one_frame(&mut reader, MAX_FRAME_PAYLOAD).await
+        };
+        // Shutdown wakes a connection parked in its frame read. Dropping the
+        // read mid-frame loses the partial frame, which is fine: the
+        // connection is being torn down anyway.
+        let read = tokio::select! {
+            biased;
+            _ = &mut shutdown => {
+                debug!("server shutting down; dropping connection");
+                return Ok(());
+            }
+            r = frame_read => r,
+        };
+        let Some(read) = read else {
+            warn!("no session established within the handshake timeout; dropping");
+            return Ok(());
         };
         let frame = match read {
             Ok(Some(b)) => b,
@@ -97,17 +121,15 @@ pub async fn reader_task(
                 return Err(e);
             }
         };
-        // Check shutdown after every frame.
-        if server
-            .shutting_down
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            debug!("server shutting down; dropping connection");
+        // The dispatcher is async but we await it inline — order-preserving and
+        // good enough for v1. An in-flight request is allowed to finish even
+        // if shutdown is requested meanwhile (cancelling a backend call midway
+        // is worse); the loop then stops before the next read.
+        let response = crate::dispatch::dispatch_frame(&server, &conn, &frame).await;
+        if conn.disconnect_requested() {
+            debug!("dropping connection at the handler's request");
             return Ok(());
         }
-        // The dispatcher is async but we await it inline — order-preserving and
-        // good enough for v1.
-        let response = crate::dispatch::dispatch_frame(&server, &conn, &frame).await;
         if slot.is_unauthenticated() && !conn.sessions.read().await.is_empty() {
             slot.mark_authenticated();
         }

@@ -19,7 +19,11 @@ pub async fn handle(
     if hdr.session_id == 0 {
         return HandlerResponse::err(ntstatus::STATUS_USER_SESSION_DELETED);
     }
-    conn.close_session(hdr.session_id, CloseKind::Client).await;
+    // The session and all its handles are released whatever happens; a
+    // failed close (e.g. a commit) is reported like it would be on CLOSE.
+    if let Some(Err(e)) = conn.close_session(hdr.session_id, CloseKind::Client).await {
+        return HandlerResponse::err(e.to_nt_status());
+    }
     let mut buf = Vec::new();
     LogoffResponse::default()
         .write_to(&mut buf)

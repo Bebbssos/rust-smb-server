@@ -327,8 +327,9 @@ pub struct ServerState {
     pub active_connections: ActiveConnections,
     pub connection_counters: Arc<ConnectionCounters>,
     pub server_start_filetime: u64,
-    /// Set when `shutdown()` is invoked; the accept loop stops on the next
-    /// iteration and connection loops abandon their next read.
+    /// Set when `shutdown()` is invoked; the accept loop stops and every
+    /// connection loop stops waiting for its next request (a request in
+    /// flight completes first) and tears down.
     pub shutdown: Arc<Notify>,
     pub shutting_down: Arc<AtomicBool>,
 }
@@ -602,8 +603,13 @@ impl SmbServer {
         self.state.config.listen_addr
     }
 
-    /// Initiate a graceful shutdown. Stops the accept loop and lets in-flight
-    /// connection tasks complete.
+    /// Initiate a graceful shutdown: stops the accept loop and wakes every
+    /// connection, including idle ones waiting for a request. A request
+    /// already being handled is allowed to finish; then each connection is
+    /// torn down, releasing its open handles through
+    /// [`Handle::close_on_disconnect`](crate::Handle::close_on_disconnect).
+    /// This only signals; [`serve`](Self::serve) returns once all of that
+    /// has completed.
     pub fn shutdown(&self) {
         self.state.shutting_down.store(true, Ordering::Release);
         self.state.shutdown.notify_waiters();
@@ -618,7 +624,12 @@ impl SmbServer {
         }
     }
 
-    /// Run the accept loop until `shutdown()` is called.
+    /// Run the accept loop until `shutdown()` is called, then wait for every
+    /// connection to finish its teardown (open handles released) before
+    /// returning.
+    ///
+    /// Connection tasks are spawned on the runtime: dropping or aborting
+    /// the `serve` future stops accepting but does not cancel them.
     pub async fn serve(self) -> io::Result<()> {
         // Ensure the listener is bound. (The user may also have called
         // `bind()` to pre-extract `local_addr()` for a test.)
@@ -638,6 +649,9 @@ impl SmbServer {
             let state = self.state.clone();
             let shutdown = state.shutdown.clone();
             let shutting_down = state.shutting_down.clone();
+            // Every connection task holds a clone of `live_tx`; once they
+            // have all ended (and ours is dropped), `live_rx` yields `None`.
+            let (live_tx, mut live_rx) = tokio::sync::mpsc::channel::<()>(1);
 
             loop {
                 tokio::select! {
@@ -666,10 +680,12 @@ impl SmbServer {
                                 };
                                 let server_state = state.clone();
                                 let span = info_span!("conn", peer = %peer);
+                                let live = live_tx.clone();
                                 tokio::spawn(async move {
                                     if let Err(e) = connection_loop(stream, server_state, slot).await {
                                         error!(error = %e, "connection loop exited with error");
                                     }
+                                    drop(live);
                                 }.instrument(span));
                             }
                             Err(e) => {
@@ -682,6 +698,10 @@ impl SmbServer {
                     }
                 }
             }
+            // Stop listening before waiting on the connections.
+            drop(listener);
+            drop(live_tx);
+            let _ = live_rx.recv().await;
             info!("server stopped");
             Ok::<(), io::Error>(())
         }
@@ -705,7 +725,7 @@ pub struct ShutdownHandle {
 }
 
 impl ShutdownHandle {
-    /// Request a graceful shutdown.
+    /// Request a graceful shutdown; see [`SmbServer::shutdown`].
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
         self.shutdown.notify_waiters();

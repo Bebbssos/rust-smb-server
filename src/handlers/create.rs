@@ -8,7 +8,7 @@ use tracing::{debug, warn};
 
 use crate::backend::{OpenIntent, OpenOptions};
 use crate::builder::Access;
-use crate::conn::state::{Connection, Open};
+use crate::conn::state::{CloseKind, Connection, Open, release_open};
 use crate::dispatch::HandlerResponse;
 use crate::handlers::shared::{dir_has_entries, lookup_session_tree, session_open_count};
 use crate::ntstatus;
@@ -162,10 +162,14 @@ pub async fn handle(
         return HandlerResponse::err(ntstatus::STATUS_DIRECTORY_NOT_EMPTY);
     }
 
-    // Allocate FileId, register Open.
+    // Allocate FileId, register Open. `backend.open` may have taken a
+    // while: if the tree was torn down meanwhile (share/user revoked,
+    // LOGOFF, TREE_DISCONNECT, connection teardown) it has already been
+    // drained, so the open must not be added to it — release it the way
+    // teardown would have and fail like a request on the gone tree.
     let tree = tree_arc.write().await;
     let file_id = tree.alloc_file_id();
-    let open = Open::new(
+    let mut open = Open::new(
         file_id,
         handle,
         if want_write { granted } else { Access::Read },
@@ -173,6 +177,14 @@ pub async fn handle(
         info.is_directory,
         delete_on_close,
     );
+    if tree.closed {
+        drop(tree);
+        debug!(path = %open.last_path, "tree closed while CREATE was opening; releasing");
+        if let Err(e) = release_open(&backend, &mut open, CloseKind::Disconnect).await {
+            warn!(path = %open.last_path, error = %e, "releasing handle failed");
+        }
+        return HandlerResponse::err(ntstatus::STATUS_NETWORK_NAME_DELETED);
+    }
     let open_arc = Arc::new(tokio::sync::RwLock::new(open));
     tree.opens.write().await.insert(file_id, open_arc);
     drop(tree);
