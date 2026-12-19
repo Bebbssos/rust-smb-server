@@ -8,7 +8,7 @@ use crate::proto::messages::{InfoType, SetInfoRequest, SetInfoResponse};
 use crate::backend::FileTimes;
 use crate::conn::state::Connection;
 use crate::dispatch::HandlerResponse;
-use crate::handlers::shared::{lookup_open, lookup_session_tree};
+use crate::handlers::shared::{dir_has_entries, lookup_open, lookup_session_tree};
 use crate::info_class as ic;
 use crate::ntstatus;
 use crate::path::SmbPath;
@@ -93,8 +93,17 @@ pub async fn handle(
             if buffer.is_empty() {
                 return HandlerResponse::err(ntstatus::STATUS_INFO_LENGTH_MISMATCH);
             }
+            let delete = buffer[0] != 0;
             let mut open = open_arc.write().await;
-            open.delete_on_close = buffer[0] != 0;
+            if delete && open.is_directory {
+                let Some(h) = open.handle.as_deref() else {
+                    return HandlerResponse::err(ntstatus::STATUS_FILE_CLOSED);
+                };
+                if dir_has_entries(h).await {
+                    return HandlerResponse::err(ntstatus::STATUS_DIRECTORY_NOT_EMPTY);
+                }
+            }
+            open.delete_on_close = delete;
             Ok(())
         }
         ic::FILE_RENAME_INFORMATION => {
@@ -116,8 +125,19 @@ pub async fn handle(
                 Ok(p) => p,
                 Err(_) => return HandlerResponse::err(ntstatus::STATUS_OBJECT_NAME_INVALID),
             };
+            let replace_if_exists = buffer[0] != 0;
+            // The path this open was made with (or last renamed to through
+            // it). Renames/deletes through *other* handles are not tracked,
+            // so it can be stale; the backend then reports the source's
+            // NotFound and must leave the target alone (see
+            // `ShareBackend::rename_replace`).
             let from = open_arc.read().await.last_path.clone();
-            match backend.rename(&from, &new_path).await {
+            let renamed = if replace_if_exists {
+                backend.rename_replace(&from, &new_path).await
+            } else {
+                backend.rename(&from, &new_path).await
+            };
+            match renamed {
                 Ok(()) => {
                     open_arc.write().await.last_path = new_path;
                     Ok(())

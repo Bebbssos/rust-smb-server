@@ -4,14 +4,15 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use crate::proto::auth::ntlm::UserCreds;
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, RwLock};
-use tracing::{Instrument, error, info, info_span};
+use tracing::{Instrument, error, info, info_span, warn};
 use uuid::Uuid;
 
 use crate::backend::ShareBackend;
@@ -93,6 +94,135 @@ pub struct ServerConfig {
     pub max_read_size: u32,
     pub max_write_size: u32,
     pub server_guid: Uuid,
+    pub limits: Limits,
+}
+
+/// Resource caps, mostly aimed at clients that never authenticate. Set
+/// through the `SmbServerBuilder` methods of the same names.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// Concurrent TCP connections; further accepts are closed at once.
+    pub max_connections: usize,
+    /// Concurrent connections that have not yet established a session.
+    pub max_unauthenticated_connections: usize,
+    /// Largest frame accepted before a session is established, checked from
+    /// the 4-byte length prefix before the body is read or allocated.
+    /// NEGOTIATE / SESSION_SETUP (NTLM) messages are a few KiB.
+    pub max_preauth_frame_size: u32,
+    /// Time from accept until a session must be established; a connection
+    /// still unauthenticated after this is dropped.
+    pub handshake_timeout: Duration,
+    /// Established sessions per connection.
+    pub max_sessions_per_connection: usize,
+    /// Tree connects per session.
+    pub max_trees_per_session: usize,
+    /// Open handles per session, across its trees.
+    pub max_opens_per_session: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_connections: 1024,
+            max_unauthenticated_connections: 64,
+            max_preauth_frame_size: 64 * 1024,
+            handshake_timeout: Duration::from_secs(30),
+            max_sessions_per_connection: 64,
+            max_trees_per_session: 128,
+            max_opens_per_session: 8192,
+        }
+    }
+}
+
+/// Live connection counts behind `Limits::max_connections` /
+/// `max_unauthenticated_connections`.
+#[derive(Default)]
+pub struct ConnectionCounters {
+    total: AtomicUsize,
+    unauthenticated: AtomicUsize,
+}
+
+/// Why `ConnectionCounters::try_admit` refused a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmitError {
+    TooManyConnections,
+    TooManyUnauthenticated,
+}
+
+impl std::fmt::Display for AdmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            AdmitError::TooManyConnections => "connection limit reached",
+            AdmitError::TooManyUnauthenticated => "unauthenticated connection limit reached",
+        })
+    }
+}
+
+/// Increment `counter` unless it is already at `max`.
+fn try_increment(counter: &AtomicUsize, max: usize) -> bool {
+    let mut n = counter.load(Ordering::Acquire);
+    while n < max {
+        match counter.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(current) => n = current,
+        }
+    }
+    false
+}
+
+impl ConnectionCounters {
+    /// Reserve a slot for a new (unauthenticated) connection.
+    pub fn try_admit(self: &Arc<Self>, limits: &Limits) -> Result<ConnectionSlot, AdmitError> {
+        if !try_increment(&self.total, limits.max_connections) {
+            return Err(AdmitError::TooManyConnections);
+        }
+        if !try_increment(
+            &self.unauthenticated,
+            limits.max_unauthenticated_connections,
+        ) {
+            self.total.fetch_sub(1, Ordering::AcqRel);
+            return Err(AdmitError::TooManyUnauthenticated);
+        }
+        Ok(ConnectionSlot {
+            counters: self.clone(),
+            unauthenticated: true,
+        })
+    }
+
+    pub fn total(&self) -> usize {
+        self.total.load(Ordering::Acquire)
+    }
+
+    pub fn unauthenticated(&self) -> usize {
+        self.unauthenticated.load(Ordering::Acquire)
+    }
+}
+
+/// One admitted connection's share of `ConnectionCounters`; released on drop.
+pub struct ConnectionSlot {
+    counters: Arc<ConnectionCounters>,
+    unauthenticated: bool,
+}
+
+impl ConnectionSlot {
+    pub fn is_unauthenticated(&self) -> bool {
+        self.unauthenticated
+    }
+
+    /// The connection established a session: it stops counting against
+    /// the unauthenticated cap (and the pre-auth frame/timeout limits).
+    pub fn mark_authenticated(&mut self) {
+        if std::mem::take(&mut self.unauthenticated) {
+            self.counters.unauthenticated.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.mark_authenticated();
+        self.counters.total.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub struct ServerUsers {
@@ -195,9 +325,11 @@ pub struct ServerState {
     pub users: ServerUsers,
     pub shares: ServerShares,
     pub active_connections: ActiveConnections,
+    pub connection_counters: Arc<ConnectionCounters>,
     pub server_start_filetime: u64,
-    /// Set when `shutdown()` is invoked; the accept loop stops on the next
-    /// iteration and connection loops abandon their next read.
+    /// Set when `shutdown()` is invoked; the accept loop stops and every
+    /// connection loop stops waiting for its next request (a request in
+    /// flight completes first) and tears down.
     pub shutdown: Arc<Notify>,
     pub shutting_down: Arc<AtomicBool>,
 }
@@ -209,6 +341,7 @@ impl ServerState {
             users,
             shares: ServerShares::new(shares),
             active_connections: ActiveConnections::new(),
+            connection_counters: Arc::new(ConnectionCounters::default()),
             server_start_filetime: now_filetime(),
             shutdown: Arc::new(Notify::new()),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -470,8 +603,13 @@ impl SmbServer {
         self.state.config.listen_addr
     }
 
-    /// Initiate a graceful shutdown. Stops the accept loop and lets in-flight
-    /// connection tasks complete.
+    /// Initiate a graceful shutdown: stops the accept loop and wakes every
+    /// connection, including idle ones waiting for a request. A request
+    /// already being handled is allowed to finish; then each connection is
+    /// torn down, releasing its open handles through
+    /// [`Handle::close_on_disconnect`](crate::Handle::close_on_disconnect).
+    /// This only signals; [`serve`](Self::serve) returns once all of that
+    /// has completed.
     pub fn shutdown(&self) {
         self.state.shutting_down.store(true, Ordering::Release);
         self.state.shutdown.notify_waiters();
@@ -486,7 +624,12 @@ impl SmbServer {
         }
     }
 
-    /// Run the accept loop until `shutdown()` is called.
+    /// Run the accept loop until `shutdown()` is called, then wait for every
+    /// connection to finish its teardown (open handles released) before
+    /// returning.
+    ///
+    /// Connection tasks are spawned on the runtime: dropping or aborting
+    /// the `serve` future stops accepting but does not cancel them.
     pub async fn serve(self) -> io::Result<()> {
         // Ensure the listener is bound. (The user may also have called
         // `bind()` to pre-extract `local_addr()` for a test.)
@@ -506,6 +649,9 @@ impl SmbServer {
             let state = self.state.clone();
             let shutdown = state.shutdown.clone();
             let shutting_down = state.shutting_down.clone();
+            // Every connection task holds a clone of `live_tx`; once they
+            // have all ended (and ours is dropped), `live_rx` yields `None`.
+            let (live_tx, mut live_rx) = tokio::sync::mpsc::channel::<()>(1);
 
             loop {
                 tokio::select! {
@@ -521,12 +667,25 @@ impl SmbServer {
                                     drop(stream);
                                     break;
                                 }
+                                let slot = match state
+                                    .connection_counters
+                                    .try_admit(&state.config.limits)
+                                {
+                                    Ok(slot) => slot,
+                                    Err(why) => {
+                                        warn!(peer = %peer, "refusing connection: {why}");
+                                        drop(stream);
+                                        continue;
+                                    }
+                                };
                                 let server_state = state.clone();
                                 let span = info_span!("conn", peer = %peer);
+                                let live = live_tx.clone();
                                 tokio::spawn(async move {
-                                    if let Err(e) = connection_loop(stream, server_state).await {
+                                    if let Err(e) = connection_loop(stream, server_state, slot).await {
                                         error!(error = %e, "connection loop exited with error");
                                     }
+                                    drop(live);
                                 }.instrument(span));
                             }
                             Err(e) => {
@@ -539,6 +698,10 @@ impl SmbServer {
                     }
                 }
             }
+            // Stop listening before waiting on the connections.
+            drop(listener);
+            drop(live_tx);
+            let _ = live_rx.recv().await;
             info!("server stopped");
             Ok::<(), io::Error>(())
         }
@@ -562,9 +725,67 @@ pub struct ShutdownHandle {
 }
 
 impl ShutdownHandle {
-    /// Request a graceful shutdown.
+    /// Request a graceful shutdown; see [`SmbServer::shutdown`].
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
         self.shutdown.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    fn limits(total: usize, unauth: usize) -> Limits {
+        Limits {
+            max_connections: total,
+            max_unauthenticated_connections: unauth,
+            ..Limits::default()
+        }
+    }
+
+    #[test]
+    fn unauthenticated_cap_frees_on_auth_and_drop() {
+        let c = Arc::new(ConnectionCounters::default());
+        let l = limits(10, 2);
+        let mut a = c.try_admit(&l).unwrap();
+        let b = c.try_admit(&l).unwrap();
+        assert_eq!(
+            c.try_admit(&l).err(),
+            Some(AdmitError::TooManyUnauthenticated)
+        );
+        // A refused admission must not leak a total slot.
+        assert_eq!(c.total(), 2);
+
+        a.mark_authenticated();
+        a.mark_authenticated(); // idempotent
+        assert_eq!(c.unauthenticated(), 1);
+        let d = c.try_admit(&l).unwrap();
+        assert_eq!(c.total(), 3);
+
+        drop(b);
+        drop(d);
+        drop(a);
+        assert_eq!((c.total(), c.unauthenticated()), (0, 0));
+    }
+
+    #[test]
+    fn total_cap_counts_authenticated_connections() {
+        let c = Arc::new(ConnectionCounters::default());
+        let l = limits(2, 2);
+        let mut a = c.try_admit(&l).unwrap();
+        a.mark_authenticated();
+        let _b = c.try_admit(&l).unwrap();
+        assert_eq!(c.try_admit(&l).err(), Some(AdmitError::TooManyConnections));
+        assert_eq!(c.unauthenticated(), 1);
+    }
+
+    #[test]
+    fn defaults_are_conservative_but_nonzero() {
+        let l = Limits::default();
+        assert!(l.max_unauthenticated_connections <= l.max_connections);
+        assert!(l.max_preauth_frame_size >= 16 * 1024);
+        assert!(l.handshake_timeout >= Duration::from_secs(10));
+        assert!(l.max_opens_per_session >= 1024);
     }
 }

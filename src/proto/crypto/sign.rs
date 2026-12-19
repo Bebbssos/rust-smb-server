@@ -145,6 +145,30 @@ mod tests {
         msg
     }
 
+    /// Signatures over `fixture_message()` with key 00 01 .. 0f, computed
+    /// with impacket (`hmac.new(key, msg, sha256)[:16]` as its SMB 2.x
+    /// `signSMB` does, and `crypto.AES_CMAC` as for 3.x).
+    #[test]
+    fn signatures_match_impacket() {
+        let key: [u8; 16] = std::array::from_fn(|i| i as u8);
+        let mut msg = fixture_message();
+        sign(&mut msg, &key, SigningAlgo::HmacSha256).unwrap();
+        assert_eq!(
+            &msg[SIG_OFF..SIG_OFF + SIG_LEN],
+            hex::decode("87d590f61f52dae6ce10f2b309a338ac")
+                .unwrap()
+                .as_slice()
+        );
+        let mut msg = fixture_message();
+        sign(&mut msg, &key, SigningAlgo::AesCmac).unwrap();
+        assert_eq!(
+            &msg[SIG_OFF..SIG_OFF + SIG_LEN],
+            hex::decode("a534c0eab7d40a013432bfb39609e654")
+                .unwrap()
+                .as_slice()
+        );
+    }
+
     #[test]
     fn sign_and_verify_hmac_sha256() {
         let key = [0xAAu8; 16];

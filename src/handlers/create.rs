@@ -8,9 +8,9 @@ use tracing::{debug, warn};
 
 use crate::backend::{OpenIntent, OpenOptions};
 use crate::builder::Access;
-use crate::conn::state::{Connection, Open};
+use crate::conn::state::{CloseKind, Connection, Open, release_open};
 use crate::dispatch::HandlerResponse;
-use crate::handlers::shared::lookup_session_tree;
+use crate::handlers::shared::{dir_has_entries, lookup_session_tree, session_open_count};
 use crate::ntstatus;
 use crate::path::SmbPath;
 use crate::server::ServerState;
@@ -46,7 +46,7 @@ const FILE_OPENED: u32 = 0x0000_0001;
 const FILE_CREATED: u32 = 0x0000_0002;
 
 pub async fn handle(
-    _server: &Arc<ServerState>,
+    server: &Arc<ServerState>,
     conn: &Arc<Connection>,
     hdr: &Smb2Header,
     body: &[u8],
@@ -60,6 +60,11 @@ pub async fn handle(
         Ok(t) => t,
         Err(s) => return HandlerResponse::err(s),
     };
+    let max_opens = server.config.limits.max_opens_per_session;
+    if session_open_count(conn, hdr.session_id).await >= max_opens {
+        warn!(limit = max_opens, "too many open handles on session");
+        return HandlerResponse::err(ntstatus::STATUS_TOO_MANY_OPENED_FILES);
+    }
     let tree = tree_arc.read().await;
     let granted = tree.granted_access;
     let backend = tree.share.backend.clone();
@@ -150,10 +155,21 @@ pub async fn handle(
         }
     };
 
-    // Allocate FileId, register Open.
+    // Delete-on-close of a non-empty directory fails here, at CREATE, like
+    // real servers — not silently at CLOSE.
+    if delete_on_close && info.is_directory && dir_has_entries(handle.as_ref()).await {
+        let _ = handle.close().await;
+        return HandlerResponse::err(ntstatus::STATUS_DIRECTORY_NOT_EMPTY);
+    }
+
+    // Allocate FileId, register Open. `backend.open` may have taken a
+    // while: if the tree was torn down meanwhile (share/user revoked,
+    // LOGOFF, TREE_DISCONNECT, connection teardown) it has already been
+    // drained, so the open must not be added to it — release it the way
+    // teardown would have and fail like a request on the gone tree.
     let tree = tree_arc.write().await;
     let file_id = tree.alloc_file_id();
-    let open = Open::new(
+    let mut open = Open::new(
         file_id,
         handle,
         if want_write { granted } else { Access::Read },
@@ -161,6 +177,14 @@ pub async fn handle(
         info.is_directory,
         delete_on_close,
     );
+    if tree.closed {
+        drop(tree);
+        debug!(path = %open.last_path, "tree closed while CREATE was opening; releasing");
+        if let Err(e) = release_open(&backend, &mut open, CloseKind::Disconnect).await {
+            warn!(path = %open.last_path, error = %e, "releasing handle failed");
+        }
+        return HandlerResponse::err(ntstatus::STATUS_NETWORK_NAME_DELETED);
+    }
     let open_arc = Arc::new(tokio::sync::RwLock::new(open));
     tree.opens.write().await.insert(file_id, open_arc);
     drop(tree);

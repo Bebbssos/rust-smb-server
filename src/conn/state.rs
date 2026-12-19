@@ -2,24 +2,33 @@
 //! connection's lifetime.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::proto::auth::ntlm::{Identity, NtlmServer};
 use crate::proto::crypto::{PreauthIntegrity, SigningAlgo};
 use crate::proto::messages::{Dialect, FileId};
 use tokio::sync::RwLock;
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::backend::Handle;
+use crate::backend::{Handle, ShareBackend};
 use crate::builder::Access;
+use crate::error::SmbResult;
 use crate::path::SmbPath;
 use crate::server::ShareBindings;
 
-/// In-flight NTLM acceptor + a `is_raw_ntlmssp` flag (true = raw, false =
-/// SPNEGO-wrapped). The handler hands the second-round response back in the
-/// same form the client opened with.
-pub type PendingAuth = Arc<Mutex<(NtlmServer, bool)>>;
+/// In-flight NTLM acceptor between the two SESSION_SETUP legs.
+pub struct PendingAuthState {
+    pub acceptor: NtlmServer,
+    /// True = raw NTLMSSP, false = SPNEGO-wrapped. The handler hands the
+    /// second-round response back in the same form the client opened with.
+    pub raw_ntlmssp: bool,
+    /// The client's SPNEGO `mechTypes` as sent, for the mechListMIC.
+    pub mech_types_der: Option<Vec<u8>>,
+}
+
+pub type PendingAuth = Arc<Mutex<PendingAuthState>>;
 
 /// Cap on concurrent incomplete (first-round-only) SESSION_SETUP exchanges
 /// per connection. Without this, a client that repeatedly starts but never
@@ -40,6 +49,9 @@ pub struct Connection {
     pub client_guid: tokio::sync::RwLock<Uuid>,
     pub dialect: tokio::sync::RwLock<Option<Dialect>>,
     pub signing_algo: tokio::sync::RwLock<SigningAlgo>,
+    /// The client's NEGOTIATE SecurityMode had SIGNING_REQUIRED
+    /// (MS-SMB2 Connection.ShouldSign): its sessions must be signed.
+    pub client_requires_signing: AtomicBool,
     /// Connection.PreauthIntegrityHashValue after NEGOTIATE. SMB 3.1.1
     /// SESSION_SETUP exchanges fork this into `session_preauth`.
     pub preauth: Mutex<PreauthIntegrity>,
@@ -63,6 +75,11 @@ pub struct Connection {
 
     /// Monotonic SessionId allocator.
     next_session_id: AtomicU64,
+
+    /// A handler decided the connection must be dropped without a reply
+    /// (e.g. a repeated NEGOTIATE, MS-SMB2 3.3.5.4); the reader stops after
+    /// the current frame and runs the teardown.
+    disconnect: AtomicBool,
 }
 
 impl Connection {
@@ -72,6 +89,7 @@ impl Connection {
             client_guid: tokio::sync::RwLock::new(Uuid::nil()),
             dialect: tokio::sync::RwLock::new(None),
             signing_algo: tokio::sync::RwLock::new(SigningAlgo::HmacSha256),
+            client_requires_signing: AtomicBool::new(false),
             preauth: Mutex::new(PreauthIntegrity::new()),
             max_read_size: tokio::sync::RwLock::new(max_read_size),
             max_write_size: tokio::sync::RwLock::new(max_write_size),
@@ -79,35 +97,64 @@ impl Connection {
             pending_auths: RwLock::new(HashMap::new()),
             session_preauth: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
+            disconnect: AtomicBool::new(false),
         }
+    }
+
+    /// Ask the reader to drop the connection after the current frame,
+    /// without sending its response.
+    pub fn request_disconnect(&self) {
+        self.disconnect.store(true, Ordering::Release);
+    }
+
+    pub fn disconnect_requested(&self) -> bool {
+        self.disconnect.load(Ordering::Acquire)
     }
 
     pub fn alloc_session_id(&self) -> u64 {
         self.next_session_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub async fn close_session(&self, session_id: u64) -> bool {
+    /// Remove a session, releasing its trees and opens (LOGOFF uses
+    /// [`CloseKind::Client`]). `None` if there was no such session;
+    /// otherwise the outcome of closing its handles (see [`Released`]).
+    pub async fn close_session(&self, session_id: u64, kind: CloseKind) -> Option<Released> {
         let removed = {
             let mut sessions = self.sessions.write().await;
             sessions.remove(&session_id)
         };
-        if let Some(sess_arc) = removed {
-            close_session_state(&sess_arc).await;
-            true
-        } else {
-            false
+        match removed {
+            Some(sess_arc) => Some(close_session_state(&sess_arc, kind).await),
+            None => None,
         }
     }
 
-    pub async fn close_tree(&self, session_id: u64, tree_id: u32) -> bool {
+    /// TREE_DISCONNECT: remove a tree, closing its opens with
+    /// [`CloseKind::Client`]. `None` if there was no such session or tree.
+    pub async fn close_tree(&self, session_id: u64, tree_id: u32) -> Option<Released> {
         let sess_arc = {
             let sessions = self.sessions.read().await;
             sessions.get(&session_id).cloned()
         };
-        let Some(sess_arc) = sess_arc else {
-            return false;
-        };
-        remove_tree_from_session(&sess_arc, tree_id).await
+        remove_tree_from_session(&sess_arc?, tree_id, CloseKind::Client).await
+    }
+
+    /// Connection teardown: release every session, tree and open still
+    /// held, closing handles with [`CloseKind::Disconnect`]. Returns the
+    /// number of sessions closed.
+    pub async fn close_all_sessions(&self) -> usize {
+        let ids: Vec<u64> = self.sessions.read().await.keys().copied().collect();
+        let mut removed = 0;
+        for session_id in ids {
+            if self
+                .close_session(session_id, CloseKind::Disconnect)
+                .await
+                .is_some()
+            {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     pub async fn close_sessions_for_user(&self, user: &str) -> usize {
@@ -126,7 +173,11 @@ impl Connection {
 
         let mut removed = 0;
         for session_id in to_remove {
-            if self.close_session(session_id).await {
+            if self
+                .close_session(session_id, CloseKind::Disconnect)
+                .await
+                .is_some()
+            {
                 removed += 1;
             }
         }
@@ -171,7 +222,10 @@ impl Connection {
             };
 
             for tree_id in tree_ids {
-                if remove_tree_from_session(&sess_arc, tree_id).await {
+                if remove_tree_from_session(&sess_arc, tree_id, CloseKind::Disconnect)
+                    .await
+                    .is_some()
+                {
                     removed += 1;
                 }
             }
@@ -180,37 +234,117 @@ impl Connection {
     }
 }
 
-async fn close_session_state(sess_arc: &Arc<RwLock<Session>>) {
+/// Outcome of releasing a tree's or session's opens: every handle is
+/// released either way; `Err` carries the first failure, which LOGOFF /
+/// TREE_DISCONNECT report to the client.
+pub type Released = SmbResult<()>;
+
+async fn close_session_state(sess_arc: &Arc<RwLock<Session>>, kind: CloseKind) -> Released {
     let sess = sess_arc.write().await;
     let trees: Vec<_> = sess.trees.write().await.drain().collect();
+    let mut outcome = Ok(());
     for (_tree_id, tree_arc) in trees {
-        close_tree_state(&tree_arc).await;
+        let r = close_tree_state(&tree_arc, kind).await;
+        if outcome.is_ok() {
+            outcome = r;
+        }
     }
+    outcome
 }
 
-async fn remove_tree_from_session(sess_arc: &Arc<RwLock<Session>>, tree_id: u32) -> bool {
+async fn remove_tree_from_session(
+    sess_arc: &Arc<RwLock<Session>>,
+    tree_id: u32,
+    kind: CloseKind,
+) -> Option<Released> {
     let removed = {
         let sess = sess_arc.read().await;
         let mut trees = sess.trees.write().await;
         trees.remove(&tree_id)
     };
-    if let Some(tree_arc) = removed {
-        close_tree_state(&tree_arc).await;
-        true
-    } else {
-        false
+    match removed {
+        Some(tree_arc) => Some(close_tree_state(&tree_arc, kind).await),
+        None => None,
     }
 }
 
-async fn close_tree_state(tree_arc: &Arc<RwLock<TreeConnect>>) {
-    let tree = tree_arc.write().await;
+/// Mark the tree closed and release every open in it. The flag is set under
+/// the tree's write lock, the same lock CREATE takes to insert a new open,
+/// so an open created concurrently either lands before the drain (and is
+/// released here) or sees the flag and releases itself.
+async fn close_tree_state(tree_arc: &Arc<RwLock<TreeConnect>>, kind: CloseKind) -> Released {
+    let mut tree = tree_arc.write().await;
+    tree.closed = true;
+    let backend = tree.share.backend.clone();
     let opens: Vec<_> = tree.opens.write().await.drain().collect();
+    drop(tree);
+    let mut outcome = Ok(());
     for (_fid, open_arc) in opens {
         let mut open = open_arc.write().await;
-        if let Some(handle) = open.handle.take() {
-            let _ = handle.close().await;
+        if open.handle.is_none() {
+            continue;
+        }
+        let path = open.last_path.clone();
+        if kind == CloseKind::Disconnect {
+            info!(path = %path, "releasing handle left open by a disconnected client");
+        }
+        if let Err(e) = release_open(&backend, &mut open, kind).await {
+            match kind {
+                // The client asked (LOGOFF / TREE_DISCONNECT): it is told
+                // through the response status, but a failed commit is
+                // still worth an error in the server log.
+                CloseKind::Client => {
+                    error!(path = %path, error = %e, "closing handle failed");
+                }
+                CloseKind::Disconnect => {
+                    warn!(path = %path, error = %e, ?kind, "releasing handle failed");
+                }
+            }
+            if outcome.is_ok() {
+                outcome = Err(e);
+            }
         }
     }
+    outcome
+}
+
+/// Why an open is being released.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseKind {
+    /// The client asked: CLOSE, or LOGOFF / TREE_DISCONNECT closing its
+    /// remaining opens. Uses [`Handle::close`].
+    Client,
+    /// The connection went away or the server revoked access; the client may
+    /// have been cut off mid-write. Uses [`Handle::close_on_disconnect`].
+    Disconnect,
+}
+
+/// Release an open's backend handle and, when delete-on-close is pending,
+/// unlink its path — the single path shared by CLOSE and every teardown.
+///
+/// Returns the error the client should see. With delete-on-close pending
+/// that is the unlink's outcome (a close error on content that is being
+/// deleted anyway is only logged); otherwise it is the close error.
+pub async fn release_open(
+    backend: &Arc<dyn ShareBackend>,
+    open: &mut Open,
+    kind: CloseKind,
+) -> SmbResult<()> {
+    let closed = match open.handle.take() {
+        Some(h) => match kind {
+            CloseKind::Client => h.close().await,
+            CloseKind::Disconnect => h.close_on_disconnect().await,
+        },
+        None => Ok(()),
+    };
+    if !open.delete_on_close {
+        return closed;
+    }
+    open.delete_on_close = false;
+    if let Err(e) = &closed {
+        warn!(path = %open.last_path, error = %e, "close failed on a delete-on-close handle");
+    }
+    backend.unlink(&open.last_path).await
 }
 
 // ---------------------------------------------------------------------------
@@ -222,7 +356,8 @@ pub struct Session {
     pub identity: Identity,
     pub session_base_key: [u8; 16],
     pub signing_key: [u8; 16],
-    /// Whether signing is required for this session's traffic.
+    /// Session.SigningRequired: unsigned requests (bar the exempt commands)
+    /// are refused and every response is signed.
     pub signing_required: bool,
     pub trees: RwLock<HashMap<u32, Arc<RwLock<TreeConnect>>>>,
     /// 3.1.1: snapshot taken at SESSION_SETUP completion (after the request
@@ -271,6 +406,9 @@ pub struct TreeConnect {
     pub share: Arc<ShareBindings>,
     pub granted_access: Access,
     pub opens: RwLock<HashMap<FileId, Arc<RwLock<Open>>>>,
+    /// Set (under the tree's write lock) when the tree is torn down; no
+    /// open may be added afterwards.
+    pub closed: bool,
     next_volatile: AtomicU64,
 }
 
@@ -281,6 +419,7 @@ impl TreeConnect {
             share,
             granted_access,
             opens: RwLock::new(HashMap::new()),
+            closed: false,
             next_volatile: AtomicU64::new(1),
         }
     }

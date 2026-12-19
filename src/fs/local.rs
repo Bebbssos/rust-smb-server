@@ -407,12 +407,56 @@ impl ShareBackend for LocalFsBackend {
         let root2 = Arc::clone(&self.root);
 
         spawn_blocking(move || -> io::Result<()> {
-            // Reject overwrite — SMB rename semantics require explicit
-            // replace-if-exists which we do not implement in v1.
+            // A missing source is reported as such, not as a collision.
+            root.symlink_metadata(&from)?;
+            // Reject overwrite — replace-if-exists is `rename_replace`.
             if root2.exists(&to_path) {
                 return Err(io::Error::from(io::ErrorKind::AlreadyExists));
             }
             root.rename(&from, &root2, &to_path)
+        })
+        .await
+        .map_err(join_to_io)
+        .map_err(io_to_smb)?
+        .map_err(io_to_smb)
+    }
+
+    /// One `renameat(2)`, which replaces an existing file atomically: the
+    /// target is never deleted unless the source takes its place. The
+    /// MS-FSA directory rules are checked up front (POSIX would let a
+    /// directory replace an empty directory).
+    async fn rename_replace(&self, from: &SmbPath, to: &SmbPath) -> SmbResult<()> {
+        if self.read_only {
+            return Err(SmbError::AccessDenied);
+        }
+        if from.is_root() || to.is_root() {
+            return Err(SmbError::NameInvalid);
+        }
+        let same = crate::backend::same_name(from, to, self.capabilities().case_sensitive);
+        let identical = from.components() == to.components();
+        let from = to_rel_path(from);
+        let to = to_rel_path(to);
+        let root = Arc::clone(&self.root);
+
+        spawn_blocking(move || -> io::Result<()> {
+            // Missing source → NotFound, before the target is looked at.
+            let from_md = root.symlink_metadata(&from)?;
+            if identical {
+                return Ok(());
+            }
+            // A case-only rename on a case-insensitive filesystem: the
+            // "existing target" is the source itself; just rename.
+            if !same {
+                match root.symlink_metadata(&to) {
+                    Ok(to_md) if to_md.is_dir() || from_md.is_dir() => {
+                        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            root.rename(&from, &root, &to)
         })
         .await
         .map_err(join_to_io)
@@ -917,5 +961,79 @@ mod tests {
             .unwrap();
         // 100ns granularity — round-trip should be sub-microsecond.
         assert!(delta < Duration::from_micros(1), "delta = {delta:?}");
+    }
+
+    // ---- rename_replace (atomic override) -------------------------------
+
+    /// Ported from review: with the emulated default, a missing source made
+    /// `rename` report the *target* as existing, so the target was unlinked
+    /// before the second rename failed with NotFound.
+    #[tokio::test]
+    async fn rename_replace_missing_source_keeps_target() {
+        let td = tempdir().unwrap();
+        std::fs::write(td.path().join("b.txt"), b"precious").unwrap();
+        let backend = LocalFsBackend::new(td.path()).unwrap();
+        let err = backend
+            .rename_replace(&p("gone.txt"), &p("b.txt"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SmbError::NotFound), "{err:?}");
+        assert_eq!(std::fs::read(td.path().join("b.txt")).unwrap(), b"precious");
+    }
+
+    #[tokio::test]
+    async fn rename_replace_directory_over_file_is_refused() {
+        let td = tempdir().unwrap();
+        std::fs::write(td.path().join("b.txt"), b"precious").unwrap();
+        std::fs::create_dir(td.path().join("d")).unwrap();
+        let backend = LocalFsBackend::new(td.path()).unwrap();
+        let err = backend
+            .rename_replace(&p("d"), &p("b.txt"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SmbError::AccessDenied), "{err:?}");
+        assert_eq!(std::fs::read(td.path().join("b.txt")).unwrap(), b"precious");
+        assert!(td.path().join("d").is_dir());
+    }
+
+    #[tokio::test]
+    async fn rename_replace_never_replaces_a_directory() {
+        let td = tempdir().unwrap();
+        std::fs::write(td.path().join("a.txt"), b"x").unwrap();
+        std::fs::create_dir(td.path().join("d")).unwrap();
+        std::fs::create_dir(td.path().join("e")).unwrap();
+        let backend = LocalFsBackend::new(td.path()).unwrap();
+        for from in ["a.txt", "e"] {
+            let err = backend.rename_replace(&p(from), &p("d")).await.unwrap_err();
+            assert!(matches!(err, SmbError::AccessDenied), "{from}: {err:?}");
+        }
+        assert!(td.path().join("a.txt").is_file());
+        assert!(td.path().join("d").is_dir());
+        assert!(td.path().join("e").is_dir());
+    }
+
+    #[tokio::test]
+    async fn rename_replace_replaces_a_file_and_same_name_is_a_noop() {
+        let td = tempdir().unwrap();
+        std::fs::write(td.path().join("a.txt"), b"new").unwrap();
+        std::fs::write(td.path().join("b.txt"), b"old").unwrap();
+        let backend = LocalFsBackend::new(td.path()).unwrap();
+        backend
+            .rename_replace(&p("b.txt"), &p("b.txt"))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(td.path().join("b.txt")).unwrap(), b"old");
+        backend
+            .rename_replace(&p("a.txt"), &p("b.txt"))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(td.path().join("b.txt")).unwrap(), b"new");
+        assert!(!td.path().join("a.txt").exists());
+        // Free target: a plain rename.
+        backend
+            .rename_replace(&p("b.txt"), &p("c.txt"))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(td.path().join("c.txt")).unwrap(), b"new");
     }
 }
